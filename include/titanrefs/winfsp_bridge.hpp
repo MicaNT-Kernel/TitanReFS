@@ -368,10 +368,17 @@ public:
 
         FSP_FSCTL_VOLUME_PARAMS params{};
         params.Version = sizeof(params);
-        params.SectorSize = 4096;
-        params.SectorsPerAllocationUnit = 16; // 64 KB ReFS clusters
+        REFS_VOLUME_DATA_BUFFER volInfo{};
+        if (IsSuccess(fs_->getVolumeInformation(volInfo)) && volInfo.bytesPerSector > 0 && volInfo.bytesPerCluster > 0) {
+            params.SectorSize = static_cast<UINT16>(volInfo.bytesPerSector);
+            params.SectorsPerAllocationUnit = static_cast<UINT16>(volInfo.bytesPerCluster / volInfo.bytesPerSector);
+            params.VolumeSerialNumber = static_cast<UINT32>(volInfo.volumeSerialNumber & 0xFFFFFFFFu);
+        } else {
+            params.SectorSize = 4096;
+            params.SectorsPerAllocationUnit = 16; // 64 KB ReFS clusters
+            params.VolumeSerialNumber = 0x8E21F4A0;
+        }
         params.MaxComponentLength = 255;
-        params.VolumeSerialNumber = 0x8E21F4A0;
         params.Flags = 0;
         const wchar_t fsName[] = L"ReFS";
         std::memcpy(params.FileSystemName, fsName, sizeof(fsName));
@@ -470,10 +477,10 @@ public:
             }
             info->AllocationSize = rec.allocatedSize;
             info->FileSize = rec.size;
-            info->CreationTime = 133400000000000000ULL;
-            info->LastAccessTime = 133400000000000000ULL;
-            info->LastWriteTime = 133400000000000000ULL;
-            info->ChangeTime = 133400000000000000ULL;
+            info->CreationTime = rec.creationTime ? rec.creationTime : 133400000000000000ULL;
+            info->LastAccessTime = rec.lastAccessTime ? rec.lastAccessTime : 133400000000000000ULL;
+            info->LastWriteTime = rec.lastWriteTime ? rec.lastWriteTime : 133400000000000000ULL;
+            info->ChangeTime = rec.changeTime ? rec.changeTime : 133400000000000000ULL;
             info->IndexNumber = rec.fileId;
         }
     }
@@ -784,10 +791,6 @@ public:
     }
 
     static NTSTATUS CbSetBasicInfo(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext, UINT32 FileAttributes, UINT64 CreationTime, UINT64 LastAccessTime, UINT64 LastWriteTime, UINT64 ChangeTime, FSP_FSCTL_FILE_INFO *FileInfo) {
-        (void)CreationTime;
-        (void)LastAccessTime;
-        (void)LastWriteTime;
-        (void)ChangeTime;
         auto* session = reinterpret_cast<WinFspMountSession*>(FileSystem->UserContext);
         auto* ctx = reinterpret_cast<RefsFileContext*>(FileContext);
         if (!session || !ctx || !session->fs_) return STATUS_ACCESS_DENIED;
@@ -795,6 +798,9 @@ public:
         std::wstring path = ctx->getPath();
         if (FileAttributes != 0 && FileAttributes != INVALID_FILE_ATTRIBUTES) {
             session->fs_->setFileAttributes(path, FileAttributes);
+        }
+        if (CreationTime != 0 || LastAccessTime != 0 || LastWriteTime != 0 || ChangeTime != 0) {
+            session->fs_->setFileTimes(path, CreationTime, LastAccessTime, LastWriteTime, ChangeTime);
         }
 
         session->populateFileInfo(path, FileInfo);
@@ -930,10 +936,10 @@ public:
             if (ent.rec.isDirectory) pDirInfo->FileInfo.FileAttributes |= FILE_ATTRIBUTE_DIRECTORY;
             pDirInfo->FileInfo.AllocationSize = ent.rec.allocatedSize;
             pDirInfo->FileInfo.FileSize = ent.rec.size;
-            pDirInfo->FileInfo.CreationTime = 133400000000000000ULL;
-            pDirInfo->FileInfo.LastAccessTime = 133400000000000000ULL;
-            pDirInfo->FileInfo.LastWriteTime = 133400000000000000ULL;
-            pDirInfo->FileInfo.ChangeTime = 133400000000000000ULL;
+            pDirInfo->FileInfo.CreationTime = ent.rec.creationTime ? ent.rec.creationTime : 133400000000000000ULL;
+            pDirInfo->FileInfo.LastAccessTime = ent.rec.lastAccessTime ? ent.rec.lastAccessTime : 133400000000000000ULL;
+            pDirInfo->FileInfo.LastWriteTime = ent.rec.lastWriteTime ? ent.rec.lastWriteTime : 133400000000000000ULL;
+            pDirInfo->FileInfo.ChangeTime = ent.rec.changeTime ? ent.rec.changeTime : 133400000000000000ULL;
             pDirInfo->FileInfo.IndexNumber = ent.rec.fileId ? ent.rec.fileId : 1;
 
             if (nameBytes > 0) {

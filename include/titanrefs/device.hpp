@@ -232,6 +232,10 @@ public:
         return Status::Success;
     }
 
+    void close() {
+        closeFile();
+    }
+
 private:
     void openFile(uint64_t defaultSize) {
         std::lock_guard<std::mutex> lock(*ioMutex_);

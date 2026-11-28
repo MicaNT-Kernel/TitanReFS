@@ -101,7 +101,7 @@ int main(int argc, char* argv[]) {
 
     if (doFormat) {
         std::cout << "[TitanReFS] Formatting " << devicePath << " with ReFS v3.12 (64KB clusters)...\n";
-        auto st = fs->format(*dev, REFS_DEFAULT_CLUSTER_SIZE, volumeLabel);
+        auto st = fs->format(dev, REFS_DEFAULT_CLUSTER_SIZE, volumeLabel);
         if (!IsSuccess(st)) {
             std::cerr << "[TitanReFS Error] Formatting failed with status code: 0x"
                       << std::hex << static_cast<uint32_t>(st) << "\n";

@@ -46,7 +46,7 @@ int main(int argc, char* argv[]) {
 
     std::cout << "[*] Formatting volume with ReFS v3.12 architecture...\n";
     titanrefs::RefsFileSystem fs;
-    auto status = fs.format(*dev, clusterSize, label);
+    auto status = fs.format(dev, clusterSize, label);
     if (!titanrefs::IsSuccess(status)) {
         std::cerr << "[-] Format failed: " << titanrefs::StatusToString(status) << "\n";
         return 1;
@@ -57,7 +57,9 @@ int main(int argc, char* argv[]) {
 
     std::cout << "[+] ReFS volume successfully synthesized and formatted!\n"
               << "    Total Clusters: " << info.totalClusters << "\n"
+              << "    Free Clusters:  " << info.freeClusters << "\n"
               << "    Cluster Size:   " << info.bytesPerCluster << " bytes\n"
+              << "    Checkpoint Seq: " << fs.getCheckpointSequenceNumber() << "\n"
               << "    ReFS Version:   " << info.majorVersion << "." << info.minorVersion << "\n"
               << "    Integrity:      " << (info.isIntegrityEnabled ? "ENABLED (CRC32C/CRC64)" : "DISABLED") << "\n";
 

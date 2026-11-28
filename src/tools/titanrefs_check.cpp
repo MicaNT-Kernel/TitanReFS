@@ -43,29 +43,32 @@ int main(int argc, char* argv[]) {
               << "    Cluster Size:   " << info.bytesPerCluster << " bytes\n"
               << "    Version:        ReFS " << info.majorVersion << "." << info.minorVersion << "\n";
 
-    std::cout << "[*] Verifying on-disk Superblock & Checkpoint CRC64 metadata...\n";
-    bool primarySbOk = false, backupSbOk = false, primaryChkpOk = false, backupChkpOk = false;
-    auto metaStatus = fs.verifyOnDiskMetadata(primarySbOk, backupSbOk, primaryChkpOk, backupChkpOk);
-    std::cout << "    Primary Superblock CRC64:  " << (primarySbOk ? "VALID" : "CORRUPT") << "\n"
-              << "    Backup Superblock CRC64:   " << (backupSbOk ? "VALID" : "CORRUPT") << "\n"
-              << "    Primary Checkpoint CRC64:  " << (primaryChkpOk ? "VALID" : "CORRUPT") << "\n"
-              << "    Backup Checkpoint CRC64:   " << (backupChkpOk ? "VALID" : "CORRUPT") << "\n";
+    std::cout << "[*] Running full on-disk CRC64 metadata & data cluster scrubber...\n";
+    titanrefs::RefsScrubReport report{};
+    auto scrubStatus = fs.scrub(report);
+    std::cout << "    Primary VBR CRC64:         " << (report.primaryVbrValid ? "VALID" : "CORRUPT") << "\n"
+              << "    Backup VBR CRC64:          " << (report.backupVbrValid ? "VALID" : "CORRUPT") << "\n"
+              << "    Primary Superblock (0x1E): " << (report.primarySuperblockValid ? "VALID" : "CORRUPT") << "\n"
+              << "    Backup Superblock 1:       " << (report.backupSuperblock1Valid ? "VALID" : "CORRUPT") << "\n"
+              << "    Backup Superblock 2:       " << (report.backupSuperblock2Valid ? "VALID" : "CORRUPT") << "\n"
+              << "    Primary Checkpoint (0x1F): " << (report.primaryCheckpointValid ? "VALID" : "CORRUPT") << "\n"
+              << "    Secondary Checkpoint:      " << (report.secondaryCheckpointValid ? "VALID" : "CORRUPT") << "\n"
+              << "    Active Checkpoint SeqNo:   " << report.activeCheckpointSeqNo << "\n"
+              << "    Metadata Pages Scanned:    " << report.metadataPagesScanned << " (Errors: " << report.metadataErrors << ")\n"
+              << "    Data Clusters Scanned:     " << report.dataClustersScanned << " (Errors: " << report.dataErrors << ")\n";
 
-    std::cout << "[*] Running background integrity stream scrubber...\n";
-    std::vector<std::wstring> corrupted;
-    fs.scrubIntegrityStreams(corrupted);
-
-    if (corrupted.empty()) {
-        std::cout << "[+] Scrub Result: CLEAN. All integrity streams verified with zero bit-rot!\n";
+    if (titanrefs::IsSuccess(scrubStatus) && report.totalErrors == 0) {
+        std::cout << "[+] Scrub Result: CLEAN. All on-disk metadata pages and data clusters verified with zero bit-rot!\n";
     } else {
-        std::cout << "[!] Scrub Result: " << corrupted.size() << " corrupted files detected!\n";
-        for (const auto& f : corrupted) {
+        std::cout << "[!] Scrub Result: " << report.totalErrors << " integrity error(s) detected across "
+                  << report.corruptedFiles.size() << " file(s)!\n";
+        for (const auto& f : report.corruptedFiles) {
             std::wcout << L"    - " << f << L"\n";
         }
     }
 
     fs.unmount();
-    if (!titanrefs::IsSuccess(metaStatus) || !corrupted.empty()) {
+    if (!titanrefs::IsSuccess(scrubStatus) || report.totalErrors != 0) {
         return 2;
     }
     return 0;
