@@ -28,6 +28,9 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 # Standalone TitanReFS Core Library
 add_library(titanrefs_core INTERFACE)
 target_include_directories(titanrefs_core INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+if (WIN32)
+    target_link_libraries(titanrefs_core INTERFACE advapi32)
+endif()
 
 # Test Suite Executable
 add_executable(titanrefs_tests tests/test_refs.cpp)

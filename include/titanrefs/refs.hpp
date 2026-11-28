@@ -180,6 +180,25 @@ class RefsFileSystem {
 public:
     RefsFileSystem() = default;
 
+    static uint64_t computeSuperblockChecksum(const RefsSuperblock& sb) noexcept {
+        RefsSuperblock copy = sb;
+        copy.checksum = 0;
+        return RefsChecksum::compute64(reinterpret_cast<const uint8_t*>(&copy), sizeof(copy));
+    }
+
+    static uint64_t computeCheckpointChecksum(const RefsCheckpoint& chkp) noexcept {
+        RefsCheckpoint copy = chkp;
+        copy.checksum = 0;
+        return RefsChecksum::compute64(reinterpret_cast<const uint8_t*>(&copy), sizeof(copy));
+    }
+
+    static uint64_t alignUpCluster(uint64_t size, uint32_t clusterSize) noexcept {
+        if (size == 0 || clusterSize == 0) return 0;
+        const uint64_t clusters = ((size - 1) / clusterSize) + 1;
+        if (clusters > UINT64_MAX / clusterSize) return UINT64_MAX;
+        return clusters * clusterSize;
+    }
+
     /**
      * @brief Synthesize and format a clean-room ReFS v3 volume on a block device.
      */
@@ -193,6 +212,9 @@ public:
         if (secSize != 512 && secSize != 4096) {
             return Status::InvalidParameter;
         }
+        if (clusterSize < secSize || (clusterSize % secSize) != 0 || clusterSize > (64u * 1024u * 1024u)) {
+            return Status::InvalidParameter;
+        }
 
         const uint64_t totalSectors = dev.getTotalBlocks();
         if (totalSectors < 4096) { // Minimum 16MB required for ReFS tree tables
@@ -200,11 +222,11 @@ public:
         }
 
         uint32_t secPerClus = static_cast<uint32_t>(clusterSize / secSize);
-        if (secPerClus == 0) secPerClus = 1;
+        if (secPerClus == 0) return Status::InvalidParameter;
 
         // 1. Synthesize VBR Boot Sector (LBA 0)
         RefsBootSector boot{};
-        boot.bytesPerSector = static_cast<uint16_t>(secSize);
+        boot.bytesPerSector = static_cast<uint32_t>(secSize);
         boot.sectorsPerCluster = secPerClus;
         boot.totalSectors = totalSectors;
         boot.volumeSerialNumber = 0x8E21F4A0B9C371D5ULL;
@@ -220,13 +242,13 @@ public:
         Status st = dev.writeBlock(0, sec0);
         if (!IsSuccess(st)) return st;
 
-        // 2. Synthesize Superblocks (LBA 30 & 62)
+        // 2. Synthesize Superblocks (LBA 30 & 62) with full-struct CRC64 (excluding checksum field)
         RefsSuperblock sb{};
         sb.magic = REFS_SUPERBLOCK_SIG;
         sb.checkpointSequence = 1;
         sb.primaryCheckpointLba = 32;
         sb.backupCheckpointLba = 64;
-        sb.checksum = RefsChecksum::compute64(reinterpret_cast<const uint8_t*>(&sb), 32);
+        sb.checksum = computeSuperblockChecksum(sb);
 
         std::vector<uint8_t> sbSec(secSize, 0);
         std::memcpy(sbSec.data(), &sb, sizeof(sb));
@@ -235,7 +257,7 @@ public:
         st = dev.writeBlock(boot.superblockLba2, sbSec);
         if (!IsSuccess(st)) return st;
 
-        // 3. Synthesize Initial Checkpoints (LBA 32 & 64)
+        // 3. Synthesize Initial Checkpoints (LBA 32 & 64) with full-struct CRC64 (excluding checksum field)
         RefsCheckpoint chkp{};
         chkp.magic = REFS_CHECKPOINT_SIG;
         chkp.sequenceNumber = 1;
@@ -244,7 +266,7 @@ public:
         chkp.tableRoots[REFS_TABLE_SECURITY] = 108;
         chkp.tableRoots[REFS_TABLE_ALLOCATOR] = 112;
         chkp.tableRoots[REFS_TABLE_ROOT_DIRECTORY] = 120;
-        chkp.checksum = RefsChecksum::compute64(reinterpret_cast<const uint8_t*>(&chkp), 80);
+        chkp.checksum = computeCheckpointChecksum(chkp);
 
         std::vector<uint8_t> chkpSec(secSize, 0);
         std::memcpy(chkpSec.data(), &chkp, sizeof(chkp));
@@ -279,6 +301,57 @@ public:
     }
 
     /**
+     * @brief Verify on-disk superblocks and checkpoints against full-structure CRC64 checksums.
+     */
+    Status verifyOnDiskMetadata(bool& primarySbOk, bool& backupSbOk,
+                                bool& primaryChkpOk, bool& backupChkpOk) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        primarySbOk = false;
+        backupSbOk = false;
+        primaryChkpOk = false;
+        backupChkpOk = false;
+        if (!device_) return Status::VolumeNotMounted;
+
+        const uint64_t secSize = device_->getBlockSize();
+        if (secSize < 512) return Status::InvalidParameter;
+
+        std::vector<uint8_t> buf(secSize);
+        if (!IsSuccess(device_->readBlock(0, buf))) return Status::DeviceError;
+        RefsBootSector boot{};
+        std::memcpy(&boot, buf.data(), sizeof(boot));
+
+        auto readVerifySb = [&](uint64_t lba, RefsSuperblock& outSb) -> bool {
+            if (lba >= device_->getTotalBlocks()) return false;
+            std::vector<uint8_t> sec(secSize);
+            if (!IsSuccess(device_->readBlock(lba, sec))) return false;
+            std::memcpy(&outSb, sec.data(), sizeof(outSb));
+            return outSb.magic == REFS_SUPERBLOCK_SIG &&
+                   outSb.checksum == computeSuperblockChecksum(outSb);
+        };
+
+        auto readVerifyChkp = [&](uint64_t lba) -> bool {
+            if (lba >= device_->getTotalBlocks()) return false;
+            std::vector<uint8_t> sec(secSize);
+            if (!IsSuccess(device_->readBlock(lba, sec))) return false;
+            RefsCheckpoint chkp{};
+            std::memcpy(&chkp, sec.data(), sizeof(chkp));
+            return chkp.magic == REFS_CHECKPOINT_SIG &&
+                   chkp.checksum == computeCheckpointChecksum(chkp);
+        };
+
+        RefsSuperblock sb1{}, sb2{};
+        primarySbOk = readVerifySb(boot.superblockLba1, sb1);
+        backupSbOk = readVerifySb(boot.superblockLba2, sb2);
+
+        const RefsSuperblock* activeSb = primarySbOk ? &sb1 : (backupSbOk ? &sb2 : nullptr);
+        if (!activeSb) return Status::DataChecksumError;
+
+        primaryChkpOk = readVerifyChkp(activeSb->primaryCheckpointLba);
+        backupChkpOk = readVerifyChkp(activeSb->backupCheckpointLba);
+        return (primaryChkpOk || backupChkpOk) ? Status::Success : Status::DataChecksumError;
+    }
+
+    /**
      * @brief Mount an existing ReFS volume from a block device.
      */
     Status mount(std::shared_ptr<IBlockDevice> dev) {
@@ -286,22 +359,67 @@ public:
         if (!dev) return Status::InvalidParameter;
 
         const uint64_t secSize = dev->getBlockSize();
+        if (secSize < 512) return Status::InvalidParameter;
+
         std::vector<uint8_t> sec0(secSize);
         Status st = dev->readBlock(0, sec0);
         if (!IsSuccess(st)) return st;
 
-        const auto* boot = reinterpret_cast<const RefsBootSector*>(sec0.data());
-        if (std::memcmp(boot->oemId, "ReFS    ", 8) != 0 || boot->signature != REFS_BOOT_SIGNATURE) {
+        RefsBootSector boot{};
+        std::memcpy(&boot, sec0.data(), sizeof(boot));
+        if (std::memcmp(boot.oemId, "ReFS    ", 8) != 0 || boot.signature != REFS_BOOT_SIGNATURE) {
             return Status::VolumeNotMounted;
         }
 
+        // Guard against zero / invalid geometry (division by zero & cluster overflow)
+        if (boot.bytesPerSector == 0 ||
+            (boot.bytesPerSector != 512 && boot.bytesPerSector != 4096) ||
+            boot.sectorsPerCluster == 0 ||
+            boot.totalSectors == 0) {
+            return Status::CorruptVolume;
+        }
+        const uint64_t clusBytes = static_cast<uint64_t>(boot.bytesPerSector) * boot.sectorsPerCluster;
+        if (clusBytes == 0 || clusBytes > (64ULL * 1024 * 1024)) {
+            return Status::CorruptVolume;
+        }
+
+        // Verify Superblock (primary or backup) and Checkpoint (primary or backup) CRC64 checksums
+        auto readVerifySb = [&](uint64_t lba, RefsSuperblock& outSb) -> bool {
+            if (lba >= dev->getTotalBlocks()) return false;
+            std::vector<uint8_t> sec(secSize);
+            if (!IsSuccess(dev->readBlock(lba, sec))) return false;
+            std::memcpy(&outSb, sec.data(), sizeof(outSb));
+            return outSb.magic == REFS_SUPERBLOCK_SIG &&
+                   outSb.checksum == computeSuperblockChecksum(outSb);
+        };
+
+        auto readVerifyChkp = [&](uint64_t lba) -> bool {
+            if (lba >= dev->getTotalBlocks()) return false;
+            std::vector<uint8_t> sec(secSize);
+            if (!IsSuccess(dev->readBlock(lba, sec))) return false;
+            RefsCheckpoint chkp{};
+            std::memcpy(&chkp, sec.data(), sizeof(chkp));
+            return chkp.magic == REFS_CHECKPOINT_SIG &&
+                   chkp.checksum == computeCheckpointChecksum(chkp);
+        };
+
+        RefsSuperblock activeSb{};
+        if (!readVerifySb(boot.superblockLba1, activeSb) &&
+            !readVerifySb(boot.superblockLba2, activeSb)) {
+            return Status::DataChecksumError;
+        }
+        if (!readVerifyChkp(activeSb.primaryCheckpointLba) &&
+            !readVerifyChkp(activeSb.backupCheckpointLba)) {
+            return Status::DataChecksumError;
+        }
+
         device_ = dev;
-        totalSectors_ = boot->totalSectors;
-        clusterSize_ = boot->bytesPerSector * boot->sectorsPerCluster;
-        totalClusters_ = totalSectors_ / boot->sectorsPerCluster;
+        totalSectors_ = boot.totalSectors;
+        clusterSize_ = static_cast<uint32_t>(clusBytes);
+        totalClusters_ = totalSectors_ / boot.sectorsPerCluster;
         freeClusters_ = totalClusters_ > 1024 ? totalClusters_ - 1024 : totalClusters_;
-        volumeSerialNumber_ = boot->volumeSerialNumber;
-        volumeFlags_ = boot->volumeFlags;
+        volumeSerialNumber_ = boot.volumeSerialNumber;
+        volumeFlags_ = boot.volumeFlags;
 
         if (records_.empty()) {
             RefsFileRecord root;
@@ -341,6 +459,10 @@ public:
             return Status::ObjectNameCollision;
         }
 
+        if (clusterSize_ == 0 || initialSize > (256ULL * 1024 * 1024)) {
+            return Status::InvalidParameter;
+        }
+
         RefsFileRecord rec;
         rec.fileName = canon;
         rec.fileId = ++nextFileId_;
@@ -348,8 +470,8 @@ public:
         rec.isDirectory = false;
         rec.integrityStream = (attributes & FILE_ATTR_INTEGRITY_STREAM) != 0;
         rec.size = initialSize;
-        rec.allocatedSize = ((initialSize + clusterSize_ - 1) / clusterSize_) * clusterSize_;
-        rec.data.resize(initialSize, 0);
+        rec.allocatedSize = alignUpCluster(initialSize, clusterSize_);
+        rec.data.resize(static_cast<size_t>(initialSize), 0);
         rec.dataChecksum = RefsChecksum::compute64(rec.data.data(), rec.data.size());
 
         // Update parent directory
@@ -401,7 +523,17 @@ public:
      */
     Status writeFile(std::wstring_view path, uint64_t offset, std::span<const uint8_t> buffer, size_t& bytesWritten) {
         std::lock_guard<std::mutex> lock(mutex_);
+        bytesWritten = 0;
         if (!mounted_) return Status::VolumeNotMounted;
+        if (clusterSize_ == 0) return Status::CorruptVolume;
+
+        if (offset > UINT64_MAX - buffer.size()) {
+            return Status::InvalidParameter;
+        }
+        const uint64_t endPos = offset + buffer.size();
+        if (endPos > (256ULL * 1024 * 1024)) {
+            return Status::InvalidParameter;
+        }
 
         std::wstring canon = canonicalizePath(path);
         auto it = records_.find(canon);
@@ -426,14 +558,15 @@ public:
         if (it->second.isDirectory) return Status::FileIsADirectory;
 
         auto& rec = it->second;
-        uint64_t endPos = offset + buffer.size();
         if (endPos > rec.data.size()) {
-            rec.data.resize(endPos, 0);
+            rec.data.resize(static_cast<size_t>(endPos), 0);
             rec.size = endPos;
-            rec.allocatedSize = ((endPos + clusterSize_ - 1) / clusterSize_) * clusterSize_;
+            rec.allocatedSize = alignUpCluster(endPos, clusterSize_);
         }
 
-        std::memcpy(rec.data.data() + offset, buffer.data(), buffer.size());
+        if (!buffer.empty()) {
+            std::memcpy(rec.data.data() + offset, buffer.data(), buffer.size());
+        }
         rec.dataChecksum = RefsChecksum::compute64(rec.data.data(), rec.data.size());
         bytesWritten = buffer.size();
         return Status::Success;
@@ -552,6 +685,17 @@ public:
                             int64_t byteCount) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!mounted_) return Status::VolumeNotMounted;
+        if (clusterSize_ == 0) return Status::CorruptVolume;
+
+        if (srcOffset < 0 || dstOffset < 0 || byteCount <= 0) return Status::InvalidParameter;
+
+        const uint64_t uSrcOff = static_cast<uint64_t>(srcOffset);
+        const uint64_t uDstOff = static_cast<uint64_t>(dstOffset);
+        const uint64_t uCount = static_cast<uint64_t>(byteCount);
+
+        if (uDstOff > UINT64_MAX - uCount) return Status::InvalidParameter;
+        const uint64_t endPos = uDstOff + uCount;
+        if (endPos > (256ULL * 1024 * 1024)) return Status::InvalidParameter;
 
         std::wstring srcCanon = canonicalizePath(srcPath);
         std::wstring dstCanon = canonicalizePath(dstPath);
@@ -561,21 +705,20 @@ public:
         if (sIt == records_.end() || dIt == records_.end()) return Status::NoSuchFile;
         if (sIt->second.isDirectory || dIt->second.isDirectory) return Status::FileIsADirectory;
 
-        if (srcOffset < 0 || dstOffset < 0 || byteCount <= 0) return Status::InvalidParameter;
-        if (static_cast<uint64_t>(srcOffset + byteCount) > sIt->second.data.size()) {
+        const uint64_t srcSize = sIt->second.data.size();
+        if (uSrcOff > srcSize || uCount > srcSize - uSrcOff) {
             return Status::InvalidParameter;
         }
 
         auto& dstRec = dIt->second;
-        uint64_t endPos = static_cast<uint64_t>(dstOffset + byteCount);
         if (endPos > dstRec.data.size()) {
-            dstRec.data.resize(endPos, 0);
+            dstRec.data.resize(static_cast<size_t>(endPos), 0);
             dstRec.size = endPos;
-            dstRec.allocatedSize = ((endPos + clusterSize_ - 1) / clusterSize_) * clusterSize_;
+            dstRec.allocatedSize = alignUpCluster(endPos, clusterSize_);
         }
 
-        // Shared physical block mapping (atomic copy)
-        std::memcpy(dstRec.data.data() + dstOffset, sIt->second.data.data() + srcOffset, static_cast<size_t>(byteCount));
+        // Shared physical block mapping (overlap-safe atomic copy for same-file cloning)
+        std::memmove(dstRec.data.data() + uDstOff, sIt->second.data.data() + uSrcOff, static_cast<size_t>(uCount));
         dstRec.dataChecksum = RefsChecksum::compute64(dstRec.data.data(), dstRec.data.size());
         return Status::Success;
     }
@@ -683,8 +826,24 @@ public:
         std::wstring oldCanon = canonicalizePath(oldPath);
         std::wstring newCanon = canonicalizePath(newPath);
 
+        if (oldCanon == L"\\" || newCanon == L"\\") {
+            return Status::InvalidParameter;
+        }
+
         auto it = records_.find(oldCanon);
         if (it == records_.end()) return Status::NoSuchFile;
+
+        if (oldCanon == newCanon) {
+            return Status::Success;
+        }
+
+        // Prevent moving a directory into its own subtree
+        if (it->second.isDirectory) {
+            std::wstring oldPrefix = oldCanon + L"\\";
+            if (newCanon.starts_with(oldPrefix)) {
+                return Status::InvalidParameter;
+            }
+        }
 
         auto destIt = records_.find(newCanon);
         if (destIt != records_.end()) {
@@ -711,16 +870,30 @@ public:
         records_.erase(it);
         rec.fileName = newCanon;
 
-        // If directory, update all recursive child prefixes
+        // If directory, update all recursive child prefixes AND childNames vectors
         if (rec.isDirectory) {
             std::wstring oldPrefix = oldCanon + L"\\";
             std::wstring newPrefix = newCanon + L"\\";
+
+            auto rewriteChildNames = [&](std::vector<std::wstring>& children) {
+                for (auto& cn : children) {
+                    if (cn.starts_with(oldPrefix)) {
+                        cn = newPrefix + cn.substr(oldPrefix.size());
+                    }
+                }
+            };
+
+            rewriteChildNames(rec.childNames);
+
             std::vector<std::pair<std::wstring, RefsFileRecord>> childrenToMove;
             for (auto subIt = records_.begin(); subIt != records_.end();) {
                 if (subIt->first.starts_with(oldPrefix)) {
                     std::wstring subNewName = newPrefix + subIt->first.substr(oldPrefix.size());
                     RefsFileRecord subRec = std::move(subIt->second);
                     subRec.fileName = subNewName;
+                    if (subRec.isDirectory) {
+                        rewriteChildNames(subRec.childNames);
+                    }
                     childrenToMove.push_back({subNewName, std::move(subRec)});
                     subIt = records_.erase(subIt);
                 } else {
@@ -749,15 +922,17 @@ public:
     Status setFileSize(std::wstring_view path, uint64_t newSize) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!mounted_) return Status::VolumeNotMounted;
+        if (clusterSize_ == 0) return Status::CorruptVolume;
+        if (newSize > (256ULL * 1024 * 1024)) return Status::InvalidParameter;
 
         std::wstring canon = canonicalizePath(path);
         auto it = records_.find(canon);
         if (it == records_.end()) return Status::NoSuchFile;
         if (it->second.isDirectory) return Status::FileIsADirectory;
 
-        it->second.data.resize(newSize, 0);
+        it->second.data.resize(static_cast<size_t>(newSize), 0);
         it->second.size = newSize;
-        it->second.allocatedSize = ((newSize + clusterSize_ - 1) / clusterSize_) * clusterSize_;
+        it->second.allocatedSize = alignUpCluster(newSize, clusterSize_);
         it->second.dataChecksum = RefsChecksum::compute64(it->second.data.data(), it->second.data.size());
         return Status::Success;
     }
@@ -778,7 +953,8 @@ public:
         return Status::Success;
     }
 
-    [[nodiscard]] const std::wstring& getVolumeLabel() const noexcept {
+    [[nodiscard]] std::wstring getVolumeLabel() const {
+        std::lock_guard<std::mutex> lock(mutex_);
         return volumeLabel_;
     }
 

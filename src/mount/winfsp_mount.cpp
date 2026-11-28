@@ -11,13 +11,23 @@
 using namespace titanrefs;
 
 namespace {
-std::atomic<bool> g_Running{true};
-WinFspMountSession g_Session;
+std::atomic<bool> g_StopRequested{false};
+
+BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType) {
+    switch (ctrlType) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+        case CTRL_CLOSE_EVENT:
+        case CTRL_SHUTDOWN_EVENT:
+            g_StopRequested.store(true);
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
 
 void SigHandler(int) {
-    std::cout << "\n[TitanReFS Mount] Stop signal received. Unmounting volume cleanly...\n";
-    g_Running = false;
-    g_Session.unmount();
+    g_StopRequested.store(true);
 }
 } // namespace
 
@@ -101,13 +111,10 @@ int main(int argc, char* argv[]) {
     } else {
         auto st = fs->mount(dev);
         if (!IsSuccess(st)) {
-            std::cout << "[TitanReFS Notice] Device does not contain a valid ReFS signature. Initializing clean ReFS volume...\n";
-            st = fs->format(*dev, REFS_DEFAULT_CLUSTER_SIZE, volumeLabel);
-            if (!IsSuccess(st)) {
-                std::cerr << "[TitanReFS Error] Failed to initialize volume: 0x"
-                          << std::hex << static_cast<uint32_t>(st) << "\n";
-                return 1;
-            }
+            std::cerr << "[TitanReFS Error] Device does not contain a valid ReFS volume (status 0x"
+                      << std::hex << static_cast<uint32_t>(st) << std::dec << ").\n"
+                      << "Refusing to auto-format to prevent data loss. Pass --format explicitly to initialize a new volume.\n";
+            return 1;
         }
     }
 
@@ -133,11 +140,13 @@ int main(int argc, char* argv[]) {
         fs->createDirectory(L"\\Data");
     }
 
+    SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
     std::signal(SIGINT, SigHandler);
     std::signal(SIGTERM, SigHandler);
 
+    WinFspMountSession session;
     std::wstring wDrive(driveLetter.begin(), driveLetter.end());
-    if (!g_Session.mount(fs, wDrive)) {
+    if (!session.mount(fs, wDrive)) {
         std::cerr << "[TitanReFS Error] Failed to mount ReFS volume to drive " << driveLetter << "\n";
         return 1;
     }
@@ -152,11 +161,12 @@ int main(int argc, char* argv[]) {
     std::cout << "Visible in Windows File Explorer, cmd, PowerShell, and all applications.\n";
     std::cout << "Press Ctrl+C to unmount cleanly...\n\n";
 
-    while (g_Running) {
-        Sleep(500);
+    while (!g_StopRequested.load()) {
+        Sleep(200);
     }
 
-    g_Session.unmount();
+    std::cout << "\n[TitanReFS Mount] Stop signal received. Unmounting volume cleanly...\n";
+    session.unmount();
     std::cout << "[TitanReFS] Volume " << driveLetter << " unmounted cleanly.\n";
     return 0;
 }

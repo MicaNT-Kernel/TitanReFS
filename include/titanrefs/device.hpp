@@ -7,6 +7,8 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <mutex>
+#include <limits>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -50,7 +52,11 @@ class MemoryBlockDevice : public IBlockDevice {
 public:
     MemoryBlockDevice(std::string name, uint64_t totalBlocks, uint64_t blockSize = 4096)
         : name_(std::move(name)), totalBlocks_(totalBlocks), blockSize_(blockSize) {
-        storage_.resize(totalBlocks_ * blockSize_, 0);
+        if (blockSize_ > 0 && totalBlocks_ <= (SIZE_MAX / blockSize_)) {
+            storage_.resize(static_cast<size_t>(totalBlocks_ * blockSize_), 0);
+        } else {
+            totalBlocks_ = 0;
+        }
     }
 
     [[nodiscard]] uint64_t getBlockSize() const noexcept override { return blockSize_; }
@@ -60,16 +66,18 @@ public:
     [[nodiscard]] const std::string& getDeviceName() const noexcept override { return name_; }
 
     Status readBlock(uint64_t lba, std::span<uint8_t> dst) override {
+        std::lock_guard<std::mutex> lock(ioMutex_);
         if (!isOnline_) return Status::NoSuchDevice;
-        if (lba >= totalBlocks_ || dst.size() < blockSize_) return Status::InvalidParameter;
-        std::memcpy(dst.data(), storage_.data() + (lba * blockSize_), blockSize_);
+        if (blockSize_ == 0 || lba >= totalBlocks_ || dst.size() < blockSize_) return Status::InvalidParameter;
+        std::memcpy(dst.data(), storage_.data() + (lba * blockSize_), static_cast<size_t>(blockSize_));
         return Status::Success;
     }
 
     Status writeBlock(uint64_t lba, std::span<const uint8_t> src) override {
+        std::lock_guard<std::mutex> lock(ioMutex_);
         if (!isOnline_) return Status::NoSuchDevice;
-        if (lba >= totalBlocks_ || src.size() < blockSize_) return Status::InvalidParameter;
-        std::memcpy(storage_.data() + (lba * blockSize_), src.data(), blockSize_);
+        if (blockSize_ == 0 || lba >= totalBlocks_ || src.size() < blockSize_) return Status::InvalidParameter;
+        std::memcpy(storage_.data() + (lba * blockSize_), src.data(), static_cast<size_t>(blockSize_));
         return Status::Success;
     }
 
@@ -80,6 +88,7 @@ public:
     std::vector<uint8_t>& getRawStorage() noexcept { return storage_; }
 
 private:
+    mutable std::mutex ioMutex_;
     std::string name_;
     uint64_t totalBlocks_{0};
     uint64_t blockSize_{4096};
@@ -94,7 +103,8 @@ private:
 class FileBlockDevice : public IBlockDevice {
 public:
     FileBlockDevice(std::string name, std::string filePath, uint64_t blockSize = 4096, uint64_t defaultSize = 128 * 1024 * 1024)
-        : name_(std::move(name)), filePath_(std::move(filePath)), blockSize_(blockSize) {
+        : name_(std::move(name)), filePath_(std::move(filePath)), blockSize_(blockSize ? blockSize : 4096),
+          ioMutex_(std::make_unique<std::mutex>()) {
         openFile(defaultSize);
     }
 
@@ -102,12 +112,11 @@ public:
         closeFile();
     }
 
-    // Non-copyable
     FileBlockDevice(const FileBlockDevice&) = delete;
     FileBlockDevice& operator=(const FileBlockDevice&) = delete;
 
-    // Movable
-    FileBlockDevice(FileBlockDevice&& other) noexcept {
+    FileBlockDevice(FileBlockDevice&& other) noexcept
+        : ioMutex_(std::make_unique<std::mutex>()) {
         *this = std::move(other);
     }
 
@@ -119,6 +128,8 @@ public:
             blockSize_ = other.blockSize_;
             totalBlocks_ = other.totalBlocks_;
             isOnline_ = other.isOnline_;
+            isRawDevice_ = other.isRawDevice_;
+            if (!ioMutex_) ioMutex_ = std::make_unique<std::mutex>();
 #ifdef _WIN32
             handle_ = other.handle_;
             other.handle_ = INVALID_HANDLE_VALUE;
@@ -133,26 +144,40 @@ public:
     [[nodiscard]] uint64_t getBlockSize() const noexcept override { return blockSize_; }
     [[nodiscard]] uint64_t getTotalBlocks() const noexcept override { return totalBlocks_; }
     [[nodiscard]] bool isOnline() const noexcept override { return isOnline_; }
-    void setOnline(bool online) noexcept override { isOnline_ = online; }
+    void setOnline(bool online) noexcept override {
+        std::lock_guard<std::mutex> lock(*ioMutex_);
+        isOnline_ = online;
+    }
     [[nodiscard]] const std::string& getDeviceName() const noexcept override { return name_; }
 
     Status readBlock(uint64_t lba, std::span<uint8_t> dst) override {
+        std::lock_guard<std::mutex> lock(*ioMutex_);
         if (!isOnline_) return Status::NoSuchDevice;
-        if (lba >= totalBlocks_ || dst.size() < blockSize_) return Status::InvalidParameter;
+        if (blockSize_ == 0 || lba >= totalBlocks_ || dst.size() < blockSize_) return Status::InvalidParameter;
+        if (lba > UINT64_MAX / blockSize_) return Status::InvalidParameter;
 
         const uint64_t offset = lba * blockSize_;
+        if (offset > static_cast<uint64_t>(INT64_MAX) ||
+            blockSize_ > static_cast<uint64_t>(INT64_MAX) - offset) {
+            return Status::InvalidParameter;
+        }
+
 #ifdef _WIN32
-        LARGE_INTEGER li;
+        if (handle_ == INVALID_HANDLE_VALUE) return Status::NoSuchDevice;
+        if (blockSize_ > static_cast<uint64_t>(MAXDWORD)) return Status::InvalidParameter;
+        LARGE_INTEGER li{};
         li.QuadPart = static_cast<LONGLONG>(offset);
         if (!SetFilePointerEx(handle_, li, nullptr, FILE_BEGIN)) {
             return Status::DeviceError;
         }
         DWORD bytesRead = 0;
-        if (!ReadFile(handle_, dst.data(), static_cast<DWORD>(blockSize_), &bytesRead, nullptr) || bytesRead != blockSize_) {
+        if (!ReadFile(handle_, dst.data(), static_cast<DWORD>(blockSize_), &bytesRead, nullptr) ||
+            bytesRead != static_cast<DWORD>(blockSize_)) {
             return Status::DeviceError;
         }
 #else
-        if (pread(fd_, dst.data(), blockSize_, offset) != static_cast<ssize_t>(blockSize_)) {
+        if (fd_ < 0) return Status::NoSuchDevice;
+        if (pread(fd_, dst.data(), static_cast<size_t>(blockSize_), static_cast<off_t>(offset)) != static_cast<ssize_t>(blockSize_)) {
             return Status::DeviceError;
         }
 #endif
@@ -160,22 +185,33 @@ public:
     }
 
     Status writeBlock(uint64_t lba, std::span<const uint8_t> src) override {
+        std::lock_guard<std::mutex> lock(*ioMutex_);
         if (!isOnline_) return Status::NoSuchDevice;
-        if (lba >= totalBlocks_ || src.size() < blockSize_) return Status::InvalidParameter;
+        if (blockSize_ == 0 || lba >= totalBlocks_ || src.size() < blockSize_) return Status::InvalidParameter;
+        if (lba > UINT64_MAX / blockSize_) return Status::InvalidParameter;
 
         const uint64_t offset = lba * blockSize_;
+        if (offset > static_cast<uint64_t>(INT64_MAX) ||
+            blockSize_ > static_cast<uint64_t>(INT64_MAX) - offset) {
+            return Status::InvalidParameter;
+        }
+
 #ifdef _WIN32
-        LARGE_INTEGER li;
+        if (handle_ == INVALID_HANDLE_VALUE) return Status::NoSuchDevice;
+        if (blockSize_ > static_cast<uint64_t>(MAXDWORD)) return Status::InvalidParameter;
+        LARGE_INTEGER li{};
         li.QuadPart = static_cast<LONGLONG>(offset);
         if (!SetFilePointerEx(handle_, li, nullptr, FILE_BEGIN)) {
             return Status::DeviceError;
         }
         DWORD bytesWritten = 0;
-        if (!WriteFile(handle_, src.data(), static_cast<DWORD>(blockSize_), &bytesWritten, nullptr) || bytesWritten != blockSize_) {
+        if (!WriteFile(handle_, src.data(), static_cast<DWORD>(blockSize_), &bytesWritten, nullptr) ||
+            bytesWritten != static_cast<DWORD>(blockSize_)) {
             return Status::DeviceError;
         }
 #else
-        if (pwrite(fd_, src.data(), blockSize_, offset) != static_cast<ssize_t>(blockSize_)) {
+        if (fd_ < 0) return Status::NoSuchDevice;
+        if (pwrite(fd_, src.data(), static_cast<size_t>(blockSize_), static_cast<off_t>(offset)) != static_cast<ssize_t>(blockSize_)) {
             return Status::DeviceError;
         }
 #endif
@@ -183,6 +219,7 @@ public:
     }
 
     Status flush() override {
+        std::lock_guard<std::mutex> lock(*ioMutex_);
 #ifdef _WIN32
         if (handle_ != INVALID_HANDLE_VALUE) {
             FlushFileBuffers(handle_);
@@ -197,24 +234,35 @@ public:
 
 private:
     void openFile(uint64_t defaultSize) {
+        std::lock_guard<std::mutex> lock(*ioMutex_);
 #ifdef _WIN32
+        isRawDevice_ = (filePath_.rfind("\\\\.\\", 0) == 0 || filePath_.rfind("\\??\\", 0) == 0);
+        DWORD creation = isRawDevice_ ? OPEN_EXISTING : OPEN_ALWAYS;
         handle_ = CreateFileA(filePath_.c_str(), GENERIC_READ | GENERIC_WRITE,
                               FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                              OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                              creation, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (handle_ == INVALID_HANDLE_VALUE) {
             isOnline_ = false;
             return;
         }
-        LARGE_INTEGER fileSize;
+        LARGE_INTEGER fileSize{};
         if (GetFileSizeEx(handle_, &fileSize) && fileSize.QuadPart > 0) {
             totalBlocks_ = static_cast<uint64_t>(fileSize.QuadPart) / blockSize_;
         } else {
-            // Initialize new file with default size
-            LARGE_INTEGER targetSize;
-            targetSize.QuadPart = static_cast<LONGLONG>(defaultSize);
-            SetFilePointerEx(handle_, targetSize, nullptr, FILE_BEGIN);
-            SetEndOfFile(handle_);
-            totalBlocks_ = defaultSize / blockSize_;
+            GET_LENGTH_INFORMATION lengthInfo{};
+            DWORD bytesReturned = 0;
+            if (DeviceIoControl(handle_, IOCTL_DISK_GET_LENGTH_INFO, nullptr, 0,
+                                &lengthInfo, sizeof(lengthInfo), &bytesReturned, nullptr) &&
+                lengthInfo.Length.QuadPart > 0) {
+                totalBlocks_ = static_cast<uint64_t>(lengthInfo.Length.QuadPart) / blockSize_;
+            } else if (!isRawDevice_ && defaultSize > 0 &&
+                       defaultSize <= static_cast<uint64_t>(INT64_MAX)) {
+                LARGE_INTEGER targetSize{};
+                targetSize.QuadPart = static_cast<LONGLONG>(defaultSize);
+                if (SetFilePointerEx(handle_, targetSize, nullptr, FILE_BEGIN) && SetEndOfFile(handle_)) {
+                    totalBlocks_ = defaultSize / blockSize_;
+                }
+            }
         }
 #else
         fd_ = open(filePath_.c_str(), O_RDWR | O_CREAT, 0644);
@@ -226,14 +274,17 @@ private:
         if (fstat(fd_, &st) == 0 && st.st_size > 0) {
             totalBlocks_ = static_cast<uint64_t>(st.st_size) / blockSize_;
         } else {
-            ftruncate(fd_, defaultSize);
-            totalBlocks_ = defaultSize / blockSize_;
+            if (ftruncate(fd_, static_cast<off_t>(defaultSize)) == 0) {
+                totalBlocks_ = defaultSize / blockSize_;
+            }
         }
 #endif
-        isOnline_ = true;
+        isOnline_ = (totalBlocks_ > 0);
     }
 
     void closeFile() {
+        if (!ioMutex_) return;
+        std::lock_guard<std::mutex> lock(*ioMutex_);
 #ifdef _WIN32
         if (handle_ != INVALID_HANDLE_VALUE) {
             CloseHandle(handle_);
@@ -253,6 +304,8 @@ private:
     uint64_t blockSize_{4096};
     uint64_t totalBlocks_{0};
     bool isOnline_{false};
+    bool isRawDevice_{false};
+    std::unique_ptr<std::mutex> ioMutex_;
 #ifdef _WIN32
     HANDLE handle_{INVALID_HANDLE_VALUE};
 #else

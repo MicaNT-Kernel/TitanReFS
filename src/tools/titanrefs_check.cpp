@@ -43,6 +43,14 @@ int main(int argc, char* argv[]) {
               << "    Cluster Size:   " << info.bytesPerCluster << " bytes\n"
               << "    Version:        ReFS " << info.majorVersion << "." << info.minorVersion << "\n";
 
+    std::cout << "[*] Verifying on-disk Superblock & Checkpoint CRC64 metadata...\n";
+    bool primarySbOk = false, backupSbOk = false, primaryChkpOk = false, backupChkpOk = false;
+    auto metaStatus = fs.verifyOnDiskMetadata(primarySbOk, backupSbOk, primaryChkpOk, backupChkpOk);
+    std::cout << "    Primary Superblock CRC64:  " << (primarySbOk ? "VALID" : "CORRUPT") << "\n"
+              << "    Backup Superblock CRC64:   " << (backupSbOk ? "VALID" : "CORRUPT") << "\n"
+              << "    Primary Checkpoint CRC64:  " << (primaryChkpOk ? "VALID" : "CORRUPT") << "\n"
+              << "    Backup Checkpoint CRC64:   " << (backupChkpOk ? "VALID" : "CORRUPT") << "\n";
+
     std::cout << "[*] Running background integrity stream scrubber...\n";
     std::vector<std::wstring> corrupted;
     fs.scrubIntegrityStreams(corrupted);
@@ -57,5 +65,8 @@ int main(int argc, char* argv[]) {
     }
 
     fs.unmount();
+    if (!titanrefs::IsSuccess(metaStatus) || !corrupted.empty()) {
+        return 2;
+    }
     return 0;
 }

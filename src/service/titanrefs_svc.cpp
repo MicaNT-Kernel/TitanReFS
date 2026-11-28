@@ -130,12 +130,8 @@ public:
         auto fs = std::make_shared<RefsFileSystem>();
         auto st = fs->mount(dev);
         if (!IsSuccess(st)) {
-            // Auto format if not yet initialized
-            st = fs->format(*dev, REFS_DEFAULT_CLUSTER_SIZE, L"Resilient Volume");
-            if (!IsSuccess(st)) {
-                err = "Failed to mount or initialize ReFS volume.";
-                return -1;
-            }
+            err = "Device does not contain a valid ReFS volume (refusing to auto-format; format explicitly first).";
+            return -1;
         }
 
         std::wstring wDrive(drive.begin(), drive.end());
@@ -520,6 +516,27 @@ static bool UninstallService() {
 // Main Entrypoint
 // ============================================================================
 
+namespace {
+std::atomic<bool> g_ConsoleStopRequested{false};
+#ifdef _WIN32
+BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType) {
+    switch (ctrlType) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+        case CTRL_CLOSE_EVENT:
+        case CTRL_SHUTDOWN_EVENT:
+            g_ConsoleStopRequested.store(true);
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+#endif
+void ConsoleSigHandler(int) {
+    g_ConsoleStopRequested.store(true);
+}
+} // namespace
+
 int main(int argc, char* argv[]) {
     if (argc >= 2) {
         std::string action = argv[1];
@@ -536,16 +553,16 @@ int main(int argc, char* argv[]) {
             auto& daemon = titanrefs::TitanRefsDaemon::Get();
             daemon.start();
 
-            std::signal(SIGINT, [](int) {
-                titanrefs::TitanRefsDaemon::Get().stop();
-            });
-            std::signal(SIGTERM, [](int) {
-                titanrefs::TitanRefsDaemon::Get().stop();
-            });
+#ifdef _WIN32
+            SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
+#endif
+            std::signal(SIGINT, ConsoleSigHandler);
+            std::signal(SIGTERM, ConsoleSigHandler);
 
-            while (daemon.isRunning()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            while (daemon.isRunning() && !g_ConsoleStopRequested.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
             }
+            daemon.stop();
             return 0;
         }
 
