@@ -296,7 +296,7 @@ private:
         }
 #else
         if (fd_ >= 0) {
-            close(fd_);
+            ::close(fd_);
             fd_ = -1;
         }
 #endif
