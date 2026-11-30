@@ -96,3 +96,98 @@ jobs:
           ./build/titanrefs_tests
           ./build/titanrefs_format test_vol.img --size 64
           ./build/titanrefs_check test_vol.img
+
+  asan-ubsan-selfheal:
+    name: ASan + UBSan & Golden-Image Bit-Rot Self-Heal (Ubuntu)
+    runs-on: ubuntu-latest
+    needs: clean-room-audit
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-13 ninja-build
+
+      - name: Configure & Build (ASan + UBSan)
+        run: |
+          cmake -B build-asan -G "Ninja" \
+            -DCMAKE_CXX_COMPILER=g++-13 \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1 -Wall -Wextra" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-asan
+
+      - name: Run CTest under ASan + UBSan
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1:abort_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          ctest --test-dir build-asan --output-on-failure
+
+      - name: Golden-Image Multi-Session Bit-Rot & Backup Superblock Self-Heal
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1:abort_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          set -euo pipefail
+          WORKDIR=$(mktemp -d)
+          trap 'rm -rf "$WORKDIR"' EXIT
+
+          echo "=== Step 1: Format 64 MiB ReFS v3.12 golden image under ASan+UBSan ==="
+          ./build-asan/titanrefs_format "$WORKDIR/golden_refs.img" --size 64 --cluster 65536 --label TITAN_REFS
+
+          echo "=== Step 2: Populate directories & files across cold CLI sessions ==="
+          printf 'TitanReFS integrity stream golden test\n' > "$WORKDIR/small.txt"
+          WORKDIR_BIN="$WORKDIR/large.bin" python3 -c '
+          import os
+          with open(os.environ["WORKDIR_BIN"], "wb") as f:
+              f.write(bytes(((i * 71 + 19) & 0xFF) for i in range(131072 + 311)))
+          '
+          ./build-asan/titanrefs_check "$WORKDIR/golden_refs.img" --mkdir /vault
+          ./build-asan/titanrefs_check "$WORKDIR/golden_refs.img" --put "$WORKDIR/small.txt" /hello.txt
+          ./build-asan/titanrefs_check "$WORKDIR/golden_refs.img" --put "$WORKDIR/large.bin" /vault/data.bin
+
+          echo "=== Step 3: Clean scrub before fault injection ==="
+          ./build-asan/titanrefs_check "$WORKDIR/golden_refs.img"
+          ./build-asan/titanrefs_check "$WORKDIR/golden_refs.img" --ls /
+          ./build-asan/titanrefs_check "$WORKDIR/golden_refs.img" --ls /vault
+
+          echo "=== Step 4: Inject live bit-rot into Primary Superblock (Cluster 0x1E) ==="
+          IMG_PATH="$WORKDIR/golden_refs.img" python3 -c '
+          import os
+          with open(os.environ["IMG_PATH"], "r+b") as f:
+              f.seek(0x1E * 65536 + 32)
+              b = f.read(1)
+              f.seek(0x1E * 65536 + 32)
+              f.write(bytes([b[0] ^ 0xFF]))
+          '
+
+          echo "=== Step 5: Verify scrubber detects Primary Superblock bit-rot (rc=2) while Backup Superblock serves data ==="
+          set +e
+          ./build-asan/titanrefs_check "$WORKDIR/golden_refs.img"
+          SCRUB_RC=$?
+          set -e
+          if [ "$SCRUB_RC" -ne 2 ]; then
+            echo "[-] Expected scrub exit code 2 on damaged Primary Superblock, got $SCRUB_RC"
+            exit 1
+          fi
+
+          ./build-asan/titanrefs_check "$WORKDIR/golden_refs.img" --cat /hello.txt > "$WORKDIR/fb_small.txt"
+          cmp "$WORKDIR/small.txt" "$WORKDIR/fb_small.txt"
+          ./build-asan/titanrefs_check "$WORKDIR/golden_refs.img" --cat /vault/data.bin > "$WORKDIR/fb_large.bin"
+          cmp "$WORKDIR/large.bin" "$WORKDIR/fb_large.bin"
+
+          echo "=== Step 6: Self-heal Primary Superblock from Backup Superblock via --repair ==="
+          ./build-asan/titanrefs_check "$WORKDIR/golden_refs.img" --repair
+
+          echo "=== Step 7: Verify 100% CLEAN scrub and byte-exact data after repair ==="
+          ./build-asan/titanrefs_check "$WORKDIR/golden_refs.img"
+          ./build-asan/titanrefs_check "$WORKDIR/golden_refs.img" --cat /hello.txt > "$WORKDIR/out_small.txt"
+          cmp "$WORKDIR/small.txt" "$WORKDIR/out_small.txt"
+          ./build-asan/titanrefs_check "$WORKDIR/golden_refs.img" --cat /vault/data.bin > "$WORKDIR/out_large.bin"
+          cmp "$WORKDIR/large.bin" "$WORKDIR/out_large.bin"
+          echo "[+] TitanReFS golden-image bit-rot failover & --repair self-heal 100% verified under ASan+UBSan!"
