@@ -238,8 +238,9 @@ void Test_Hardening_Regressions() {
 
     // 1. LZ4 tiny inputs (< 12 bytes) & crafted invalid back-reference offsets
     for (size_t sz = 0; sz <= 16; ++sz) {
-        std::vector<uint8_t> raw(sz);
-        for (size_t i = 0; i < sz; ++i) raw[i] = static_cast<uint8_t>('A' + i);
+        std::vector<uint8_t> raw;
+        raw.reserve(sz);
+        for (size_t i = 0; i < sz; ++i) raw.push_back(static_cast<uint8_t>('A' + i));
         std::vector<uint8_t> comp;
         titanrefs::CompressionEngine::CompressLZ4(raw, comp);
         std::vector<uint8_t> decomp(sz, 0xCC);
@@ -1225,6 +1226,570 @@ void Test_MultiLevel_BTree_4K_Clusters() {
     std::cout << "    [PASS] Multi-level MSB+ B+tree (4 KiB clusters, interior + leaf nodes) verified across cold remount\n";
 }
 
+namespace {
+
+struct Wave10Rng {
+    uint64_t state;
+    explicit Wave10Rng(uint64_t seed) noexcept : state(seed ? seed : 0xA0761D6478BD642FULL) {}
+    uint64_t next64() noexcept {
+        uint64_t x = state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        state = x;
+        return x * 2685821657736338717ULL;
+    }
+    uint32_t next32() noexcept { return static_cast<uint32_t>(next64() >> 32); }
+    uint8_t nextByte() noexcept { return static_cast<uint8_t>(next64() & 0xFFu); }
+};
+
+uint64_t countRawOnDiskAlocSetBits(titanrefs::IBlockDevice& dev,
+                                   const titanrefs::RefsCheckpoint& ck,
+                                   uint32_t secPerClus,
+                                   uint32_t pageSize) {
+    uint64_t totalSetBits = 0;
+    uint64_t curLcn = ck.allocatorBitmapRootLcn;
+    uint32_t pagesVisited = 0;
+    const uint64_t secSize = dev.getBlockSize();
+    const uint64_t secPerPage = pageSize / secSize;
+    std::vector<uint8_t> pageBuf(pageSize, 0);
+
+    while (curLcn != 0 && pagesVisited < ck.allocatorPageCount) {
+        const uint64_t startLba = curLcn * secPerClus;
+        for (uint64_t s = 0; s < secPerPage; ++s) {
+            std::span<uint8_t> dst(pageBuf.data() + static_cast<size_t>(s * secSize), static_cast<size_t>(secSize));
+            ASSERT_TRUE(titanrefs::IsSuccess(dev.readBlock(startLba + s, dst)), "read raw ALOC page sector");
+        }
+        titanrefs::RefsAllocPageHeader ah{};
+        std::memcpy(&ah, pageBuf.data(), sizeof(ah));
+        ASSERT_EQ(ah.page.signature, titanrefs::REFS_ALLOC_SIG, "raw ALOC signature mismatch");
+        ASSERT_EQ(ah.page.checksum, titanrefs::RefsFileSystem::computePageChecksum(pageBuf), "raw ALOC CRC64 mismatch");
+
+        for (uint64_t b = 0; b < ah.clusterBitCount; ++b) {
+            const size_t byteIdx = sizeof(titanrefs::RefsAllocPageHeader) + static_cast<size_t>(b >> 3);
+            if ((pageBuf[byteIdx] & static_cast<uint8_t>(1u << (b & 7u))) != 0) {
+                ++totalSetBits;
+            }
+        }
+        curLcn = ah.nextPageLcn;
+        ++pagesVisited;
+    }
+    ASSERT_EQ(pagesVisited, ck.allocatorPageCount, "raw ALOC page chain count mismatch");
+    return totalSetBits;
+}
+
+void stampRefsPageCrc(std::vector<uint8_t>& pageBuf) {
+    titanrefs::RefsPageHeader hdr{};
+    std::memcpy(&hdr, pageBuf.data(), sizeof(hdr));
+    hdr.checksum = 0;
+    std::memcpy(pageBuf.data(), &hdr, sizeof(hdr));
+    hdr.checksum = titanrefs::RefsFileSystem::computePageChecksum(pageBuf);
+    std::memcpy(pageBuf.data(), &hdr, sizeof(hdr));
+}
+
+} // namespace
+
+void Test_Wave10_MultiLevel_MSBPlus_And_ALOC_Stress() {
+    std::cout << "[*] Running Test_Wave10_MultiLevel_MSBPlus_And_ALOC_Stress...\n";
+    const std::string imgPath = makeTempImagePath("titanrefs_wave10_msb_aloc");
+
+    // 4 KiB clusters on a 32 MiB volume (8192 clusters): forces multi-level MSB+ B+trees (level >= 1)
+    // across Object, RootDir, Container, and Checksum tables, AND tight ALOC bitmap accounting!
+    constexpr uint64_t kVolBytes = 32ULL * 1024ULL * 1024ULL;
+    constexpr uint32_t kClusterSize = 4096u;
+    constexpr uint32_t kSecPerClus = 1u;
+    constexpr int kNumDirs = 6;
+    constexpr int kFilesPerDir = 22; // 132 files across 6 nested directories!
+    constexpr int kTotalFiles = kNumDirs * kFilesPerDir;
+    constexpr uint64_t kSystemReservedClusters = titanrefs::REFS_FIRST_ALLOCATABLE_LCN + 4ULL; // 32 + 4 = 36
+
+    auto makePayload = [](int id, uint32_t rev, size_t len) {
+        std::vector<uint8_t> buf(len);
+        for (size_t i = 0; i < len; ++i) {
+            buf[i] = static_cast<uint8_t>(((i * 47u) + static_cast<uint32_t>(id) * 19u + rev * 61u) & 0xFFu);
+        }
+        return buf;
+    };
+
+    auto assertZeroAlocLeaks = [&](titanrefs::RefsFileSystem& fs, titanrefs::IBlockDevice& dev) {
+        titanrefs::REFS_VOLUME_DATA_BUFFER vol{};
+        ASSERT_TRUE(titanrefs::IsSuccess(fs.getVolumeInformation(vol)), "getVolumeInformation for ALOC check");
+        const auto ck = fs.getActiveCheckpointSnapshot();
+        const uint64_t rawSetBits = countRawOnDiskAlocSetBits(dev, ck, kSecPerClus, fs.getMetadataPageSize());
+        const uint64_t expectedUsed = kSystemReservedClusters +
+                                      static_cast<uint64_t>(fs.getAllocatedDataClusterCount()) +
+                                      static_cast<uint64_t>(fs.getActiveMetadataPageCount());
+        ASSERT_EQ(rawSetBits, expectedUsed, "ALOC set bits must EXACTLY equal reserved + live data + live metadata (0 leaks!)");
+        ASSERT_EQ(vol.freeClusters, vol.totalClusters - rawSetBits, "freeClusters must match exact raw ALOC bitmap");
+    };
+
+    std::map<std::wstring, std::vector<uint8_t>> expectedFiles;
+    uint64_t baselineEmptyFreeClusters = 0;
+
+    // Session 1: Format, create 132 files in nested dirs, verify multi-level MSB+, delete half,
+    // overwrite/grow/shrink survivors, verify zero ALOC leaks!
+    {
+        auto dev = std::make_shared<titanrefs::FileBlockDevice>("W10Stress1", imgPath, 4096, kVolBytes);
+        ASSERT_TRUE(dev->isOnline(), "FileBlockDevice must open");
+        titanrefs::RefsFileSystem fs;
+        ASSERT_TRUE(titanrefs::IsSuccess(fs.format(dev, kClusterSize, L"W10_MSB_ALOC")), "4K format must succeed");
+
+        titanrefs::REFS_VOLUME_DATA_BUFFER initVol{};
+        ASSERT_TRUE(titanrefs::IsSuccess(fs.getVolumeInformation(initVol)), "init vol info");
+        baselineEmptyFreeClusters = initVol.freeClusters;
+        assertZeroAlocLeaks(fs, *dev);
+
+        ASSERT_TRUE(titanrefs::IsSuccess(fs.createDirectory(L"\\W10")), "mkdir \\W10");
+        for (int d = 0; d < kNumDirs; ++d) {
+            std::wstring dp = L"\\W10\\D" + std::to_wstring(d);
+            ASSERT_TRUE(titanrefs::IsSuccess(fs.createDirectory(dp)), "mkdir \\W10\\Dn");
+            ASSERT_TRUE(titanrefs::IsSuccess(fs.createDirectory(dp + L"\\Sub")), "mkdir \\W10\\Dn\\Sub");
+        }
+
+        size_t written = 0;
+        for (int idx = 0; idx < kTotalFiles; ++idx) {
+            int d = idx % kNumDirs;
+            std::wstring path = L"\\W10\\D" + std::to_wstring(d) + L"\\Sub\\entry_" + std::to_wstring(idx) + L".bin";
+            // Varying sizes: 1 to 4 clusters (500 B .. 14 KiB)
+            size_t len = (idx % 4 == 0) ? (12288u + static_cast<size_t>((idx % 5) * 513u))
+                       : (idx % 2 == 0) ? (5000u + static_cast<size_t>((idx % 7) * 257u))
+                                        : (400u + static_cast<size_t>((idx % 9) * 173u));
+            auto body = makePayload(idx, 1, len);
+            ASSERT_TRUE(titanrefs::IsSuccess(fs.writeFile(path, 0, body, written)) && written == body.size(), "write stress file");
+            expectedFiles[path] = std::move(body);
+        }
+
+        // Verify genuine multi-level MSB+ B+trees across ALL tables!
+        const auto peakCk = fs.getActiveCheckpointSnapshot();
+        ASSERT_TRUE(peakCk.objectTableLevels >= 1u, "Object Table MSB+ must split to level >= 1");
+        ASSERT_TRUE(peakCk.rootDirTreeLevels >= 1u, "RootDir Table MSB+ must split to level >= 1");
+        ASSERT_TRUE(peakCk.containerTableLevels >= 1u, "Container Table MSB+ must split to level >= 1");
+        ASSERT_TRUE(peakCk.checksumTreeLevels >= 1u, "Checksum Table MSB+ must split to level >= 1");
+        assertZeroAlocLeaks(fs, *dev);
+
+        // Zero-copy reflink clone on a multi-cluster file before mutations
+        const std::wstring cloneSrc = L"\\W10\\D0\\Sub\\entry_0.bin";
+        const std::wstring cloneDst = L"\\W10\\D0\\Sub\\cloned_reflink.bin";
+        ASSERT_TRUE(titanrefs::IsSuccess(fs.createFile(cloneDst, titanrefs::FILE_ATTR_ARCHIVE | titanrefs::FILE_ATTR_INTEGRITY_STREAM, 0)),
+                    "create reflink target");
+        const size_t alignedCloneBytes = (expectedFiles[cloneSrc].size() / kClusterSize) * kClusterSize;
+        ASSERT_TRUE(alignedCloneBytes >= kClusterSize * 2, "reflink source must span >= 2 clusters");
+        const size_t dataClustersBeforeClone = fs.getAllocatedDataClusterCount();
+        ASSERT_TRUE(titanrefs::IsSuccess(fs.duplicateExtents(cloneSrc, 0, cloneDst, 0, static_cast<int64_t>(alignedCloneBytes))),
+                    "zero-copy reflink must succeed");
+        ASSERT_EQ(fs.getAllocatedDataClusterCount(), dataClustersBeforeClone, "zero-copy reflink must allocate 0 new data clusters");
+        expectedFiles[cloneDst] = std::vector<uint8_t>(expectedFiles[cloneSrc].begin(),
+                                                       expectedFiles[cloneSrc].begin() + static_cast<std::ptrdiff_t>(alignedCloneBytes));
+        assertZeroAlocLeaks(fs, *dev);
+
+        // Delete half (66 odd-indexed files), overwrite 22, grow 22, shrink 22!
+        const uint64_t freeBeforeDeletes = [&]() {
+            titanrefs::REFS_VOLUME_DATA_BUFFER v{};
+            fs.getVolumeInformation(v);
+            return v.freeClusters;
+        }();
+
+        for (int idx = 0; idx < kTotalFiles; ++idx) {
+            int d = idx % kNumDirs;
+            std::wstring path = L"\\W10\\D" + std::to_wstring(d) + L"\\Sub\\entry_" + std::to_wstring(idx) + L".bin";
+            if (idx % 2 == 1) {
+                ASSERT_TRUE(titanrefs::IsSuccess(fs.deleteFile(path)), "delete half file");
+                expectedFiles.erase(path);
+            } else if (idx % 6 == 0) {
+                // Cross-cluster overwrite (including CoW divergence on entry_0.bin shared with cloneDst!)
+                auto patch = makePayload(idx, 2, 5000);
+                ASSERT_TRUE(titanrefs::IsSuccess(fs.writeFile(path, 2000, patch, written)) && written == patch.size(), "overwrite file");
+                auto& exp = expectedFiles[path];
+                if (exp.size() < 7000) exp.resize(7000, 0);
+                std::memcpy(exp.data() + 2000, patch.data(), patch.size());
+            } else if (idx % 6 == 2) {
+                // Grow via setFileSize (adds zero-filled integrity-checked clusters)
+                const uint64_t grownSize = expectedFiles[path].size() + 6144ULL;
+                ASSERT_TRUE(titanrefs::IsSuccess(fs.setFileSize(path, grownSize)), "grow file via setFileSize");
+                expectedFiles[path].resize(static_cast<size_t>(grownSize), 0);
+            } else if (idx % 6 == 4) {
+                // Shrink via setFileSize (reclaims tail clusters + zeros partial tail bytes!)
+                const uint64_t shrunkSize = (idx % 12 == 4) ? 1500ULL : 4096ULL;
+                ASSERT_TRUE(titanrefs::IsSuccess(fs.setFileSize(path, shrunkSize)), "shrink file via setFileSize");
+                expectedFiles[path].resize(static_cast<size_t>(shrunkSize), 0);
+            }
+        }
+
+        assertZeroAlocLeaks(fs, *dev);
+        titanrefs::REFS_VOLUME_DATA_BUFFER afterHalfVol{};
+        ASSERT_TRUE(titanrefs::IsSuccess(fs.getVolumeInformation(afterHalfVol)), "vol info after half delete");
+        ASSERT_TRUE(afterHalfVol.freeClusters > freeBeforeDeletes, "deleting half + shrinking must net reclaim ALOC clusters");
+
+        titanrefs::RefsScrubReport s1{};
+        ASSERT_TRUE(titanrefs::IsSuccess(fs.scrub(s1)) && s1.totalErrors == 0ULL, "S1 scrub must pass clean");
+        fs.unmount();
+        dev->close();
+    }
+
+    // Session 2: Cold remount #1 -> verify bit-exact surviving files + recreate deleted half (reusing ALOC clusters!)
+    {
+        auto dev = std::make_shared<titanrefs::FileBlockDevice>("W10Stress2", imgPath, 4096, 0);
+        titanrefs::RefsFileSystem fs;
+        ASSERT_TRUE(titanrefs::IsSuccess(fs.mount(dev)), "Cold remount #1 must succeed");
+        assertZeroAlocLeaks(fs, *dev);
+
+        for (const auto& [path, exp] : expectedFiles) {
+            std::vector<uint8_t> rd(exp.size(), 0);
+            size_t br = 0;
+            ASSERT_TRUE(titanrefs::IsSuccess(fs.readFile(path, 0, rd, br)), "remount #1 read survivor");
+            ASSERT_EQ(br, exp.size(), "remount #1 read size");
+            ASSERT_TRUE(rd == exp, "remount #1 bit-exact payload mismatch");
+        }
+        for (int idx = 1; idx < kTotalFiles; idx += 2) {
+            int d = idx % kNumDirs;
+            std::wstring path = L"\\W10\\D" + std::to_wstring(d) + L"\\Sub\\entry_" + std::to_wstring(idx) + L".bin";
+            ASSERT_FALSE(fs.fileExists(path), "deleted file must not resurrect on cold remount");
+        }
+
+        // Recreate all 66 deleted files with new multi-cluster data (forces ALOC cluster reuse!)
+        size_t written = 0;
+        for (int idx = 1; idx < kTotalFiles; idx += 2) {
+            int d = idx % kNumDirs;
+            std::wstring path = L"\\W10\\D" + std::to_wstring(d) + L"\\Sub\\entry_" + std::to_wstring(idx) + L".bin";
+            size_t len = (idx % 5 == 0) ? 10000u : 2200u;
+            auto body = makePayload(idx, 7, len);
+            ASSERT_TRUE(titanrefs::IsSuccess(fs.writeFile(path, 0, body, written)) && written == body.size(), "recreate file");
+            expectedFiles[path] = std::move(body);
+        }
+        assertZeroAlocLeaks(fs, *dev);
+        fs.unmount();
+        dev->close();
+    }
+
+    // Session 3: Cold remount #2 -> verify ALL 133 files bit-exact, remove \W10 subtree, prove 0 leaked ALOC clusters!
+    {
+        auto dev = std::make_shared<titanrefs::FileBlockDevice>("W10Stress3", imgPath, 4096, 0);
+        titanrefs::RefsFileSystem fs;
+        ASSERT_TRUE(titanrefs::IsSuccess(fs.mount(dev)), "Cold remount #2 must succeed");
+
+        titanrefs::RefsScrubReport s3{};
+        ASSERT_TRUE(titanrefs::IsSuccess(fs.scrub(s3)) && s3.totalErrors == 0ULL, "Cold remount #2 scrub must pass");
+
+        for (const auto& [path, exp] : expectedFiles) {
+            std::vector<uint8_t> rd(exp.size(), 0);
+            size_t br = 0;
+            ASSERT_TRUE(titanrefs::IsSuccess(fs.readFile(path, 0, rd, br)), "remount #2 read");
+            ASSERT_EQ(br, exp.size(), "remount #2 read size");
+            ASSERT_TRUE(rd == exp, "remount #2 bit-exact payload mismatch");
+        }
+
+        // Recursively delete entire \W10 subtree -> ALOC MUST return to EXACT empty-volume free cluster count!
+        ASSERT_TRUE(titanrefs::IsSuccess(fs.removeDirectoryRecursive(L"\\W10")), "removeDirectoryRecursive \\W10");
+        ASSERT_EQ(fs.getAllocatedDataClusterCount(), 0u, "0 data clusters must remain after deleting \\W10");
+        assertZeroAlocLeaks(fs, *dev);
+
+        titanrefs::REFS_VOLUME_DATA_BUFFER finalVol{};
+        ASSERT_TRUE(titanrefs::IsSuccess(fs.getVolumeInformation(finalVol)), "final vol info");
+        ASSERT_EQ(finalVol.freeClusters, baselineEmptyFreeClusters,
+                  "ALOC freeClusters MUST return to exact empty-volume baseline (0 leaked clusters!)");
+
+        titanrefs::RefsScrubReport finalScrub{};
+        ASSERT_TRUE(titanrefs::IsSuccess(fs.scrub(finalScrub)) && finalScrub.totalErrors == 0ULL, "final scrub clean");
+        fs.unmount();
+        dev->close();
+    }
+
+    removeTempImage(imgPath);
+    std::cout << "    [PASS] Wave-10 multi-level MSB+ B+tree & exact zero-leak ALOC bitmap stress verified across 133 files\n";
+}
+
+void Test_Wave10_DualCHKP_TornWrite_And_Parser_Fuzzing() {
+    std::cout << "[*] Running Test_Wave10_DualCHKP_TornWrite_And_Parser_Fuzzing...\n";
+    Wave10Rng rng(0x52654653573130ULL);
+
+    // ------------------------------------------------------------------------
+    // Part A: Dual CHKP Checkpoint Torn-Write Rollback (Both Torn-CHKP & Torn-MSB+ Scenarios!)
+    // ------------------------------------------------------------------------
+    {
+        auto dev = std::make_shared<titanrefs::MemoryBlockDevice>("DualChkpDev", 8192, 4096); // 32 MiB = 512x 64KiB clusters
+        titanrefs::RefsFileSystem fs;
+        ASSERT_TRUE(titanrefs::IsSuccess(fs.format(dev, 65536, L"CHKP_ROLLBACK")), "format failed");
+
+        const std::string stablePayload = "Transaction K committed durable payload!";
+        const std::string tornPayload   = "Transaction K+1 torn payload that MUST be rolled back!";
+        size_t w = 0;
+        ASSERT_TRUE(titanrefs::IsSuccess(fs.writeFile(L"\\stable.txt", 0,
+                    std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(stablePayload.data()), stablePayload.size()), w)),
+                    "write stable.txt");
+
+        const uint64_t totalClusters = 512ULL;
+        const uint64_t slotAOff = titanrefs::REFS_PRIMARY_CHECKPOINT_LCN * 65536ULL;
+        const uint64_t slotBOff = (totalClusters - 4ULL) * 65536ULL;
+        const uint64_t seqK = fs.getCheckpointSequenceNumber();
+        const uint32_t pageSize = fs.getMetadataPageSize();
+
+        // Snapshot valid Checkpoint K from Slot B before performing Transaction K+1
+        std::vector<uint8_t> savedChkpK(pageSize);
+        std::memcpy(savedChkpK.data(), dev->getRawStorage().data() + slotBOff, pageSize);
+
+        // Commit Transaction K+1 (adds \torn_only.txt and overwrites \stable.txt)
+        ASSERT_TRUE(titanrefs::IsSuccess(fs.writeFile(L"\\torn_only.txt", 0,
+                    std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(tornPayload.data()), tornPayload.size()), w)),
+                    "write torn_only.txt in tx K+1");
+        const uint64_t seqK1 = fs.getCheckpointSequenceNumber();
+        ASSERT_EQ(seqK1, seqK + 1ULL, "seqNo must advance by 1");
+        const auto ckK1 = fs.getActiveCheckpointSnapshot();
+        fs.unmount();
+
+        // Scenario A1: Simulate crash between Phase 2 & Phase 3 where Slot A holds valid K+1 with CRC64 intact,
+        // Slot B still holds intact K, AND K+1's Object Table MSB+ root page suffered a torn write!
+        std::vector<uint8_t> savedSlotAK1(pageSize);
+        std::memcpy(savedSlotAK1.data(), dev->getRawStorage().data() + slotAOff, pageSize);
+        std::memcpy(dev->getRawStorage().data() + slotBOff, savedChkpK.data(), pageSize);
+
+        const uint64_t objRootK1Off = ckK1.objectTableRootLcn * 65536ULL;
+        const uint8_t origObjByte = dev->getRawStorage()[objRootK1Off + 128];
+        dev->getRawStorage()[objRootK1Off + 128] ^= 0xFFu; // Tear K+1's Object Table B+tree root!
+
+        {
+            titanrefs::RefsFileSystem rbFs;
+            ASSERT_TRUE(titanrefs::IsSuccess(rbFs.mount(dev)),
+                        "mount MUST reject K+1 with torn MSB+ page and roll back cleanly to prior valid Checkpoint K");
+            ASSERT_EQ(rbFs.getCheckpointSequenceNumber(), seqK, "rollback must land strictly on seqNo K");
+            ASSERT_FALSE(rbFs.fileExists(L"\\torn_only.txt"), "tx K+1 file must not exist after rollback to K");
+            std::vector<uint8_t> rd(stablePayload.size());
+            size_t br = 0;
+            ASSERT_TRUE(titanrefs::IsSuccess(rbFs.readFile(L"\\stable.txt", 0, rd, br)), "read stable.txt after rollback");
+            ASSERT_EQ(std::string(rd.begin(), rd.end()), stablePayload, "stable.txt must be bit-exact from tx K");
+            rbFs.unmount();
+        }
+
+        // Restore K+1's Object Table root and now tear Slot A (active CHKP CRC64 invalid) while Slot B holds K
+        dev->getRawStorage()[objRootK1Off + 128] = origObjByte;
+        std::memset(dev->getRawStorage().data() + slotAOff + 64, 0xA5, 512);
+
+        {
+            titanrefs::RefsFileSystem rbFs2;
+            ASSERT_TRUE(titanrefs::IsSuccess(rbFs2.mount(dev)), "mount MUST roll back when active CHKP slot is torn");
+            ASSERT_EQ(rbFs2.getCheckpointSequenceNumber(), seqK, "active CHKP torn rollback must select prior valid seqNo K");
+            ASSERT_FALSE(rbFs2.fileExists(L"\\torn_only.txt"), "torn tx K+1 must not leak into seqNo K");
+
+            // Self-heal torn Slot A from valid Slot B (K), verify 100% clean scrub
+            titanrefs::RefsScrubReport rep{};
+            ASSERT_TRUE(titanrefs::IsSuccess(rbFs2.repair(rep)), "repair() must heal torn CHKP slot from prior valid CHKP");
+            ASSERT_EQ(rep.totalErrors, 0ULL, "repaired dual-checkpoint volume must scrub 100% clean");
+            ASSERT_TRUE(rep.primaryCheckpointValid && rep.secondaryCheckpointValid, "both CHKP slots valid after repair");
+            rbFs2.unmount();
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Part B: 250+ Deterministic PRNG Fuzz Buffers Against VBR / SB (0x1E) / CHKP / ALOC / MSB+ Parsers
+    // ------------------------------------------------------------------------
+    auto baseDev = std::make_shared<titanrefs::MemoryBlockDevice>("RefsFuzzBase", 4096, 4096); // 16 MiB = 256x 64KiB clusters
+    titanrefs::RefsCheckpoint baseCk{};
+    {
+        titanrefs::RefsFileSystem baseFs;
+        ASSERT_TRUE(titanrefs::IsSuccess(baseFs.format(baseDev, 65536, L"FUZZ_BASE")), "fuzz base format");
+        ASSERT_TRUE(titanrefs::IsSuccess(baseFs.createDirectory(L"\\FuzzDir")), "fuzz base mkdir");
+        size_t w = 0;
+        std::vector<uint8_t> data(8192, 0x3C);
+        ASSERT_TRUE(titanrefs::IsSuccess(baseFs.writeFile(L"\\FuzzDir\\blob.bin", 0, data, w)), "fuzz base write");
+        baseCk = baseFs.getActiveCheckpointSnapshot();
+        baseFs.unmount();
+    }
+
+    const uint64_t totalClusters = 256ULL;
+    const uint32_t pageSize = titanrefs::REFS_PAGE_SIZE_64K;
+    const uint64_t sb1Off = titanrefs::REFS_PRIMARY_SUPERBLOCK_LCN * 65536ULL;
+    const uint64_t sb2Off = (totalClusters - 3ULL) * 65536ULL;
+    const uint64_t sb3Off = (totalClusters - 2ULL) * 65536ULL;
+    const uint64_t ck1Off = titanrefs::REFS_PRIMARY_CHECKPOINT_LCN * 65536ULL;
+    const uint64_t ck2Off = (totalClusters - 4ULL) * 65536ULL;
+
+    auto fuzzDev = std::make_shared<titanrefs::MemoryBlockDevice>("RefsFuzzScratch", 4096, 4096);
+    for (int iter = 0; iter < 250; ++iter) {
+        fuzzDev->getRawStorage() = baseDev->getRawStorage();
+        auto& raw = fuzzDev->getRawStorage();
+        const int mode = iter % 6;
+
+        if (mode == 0) {
+            // Fuzz Primary & Backup VBRs (including CRC64-stamped invalid totalSectors=0/1/10 underflow traps!)
+            titanrefs::RefsBootSector vbr{};
+            std::memcpy(&vbr, raw.data(), sizeof(vbr));
+            const int sub = (iter / 6) % 5;
+            if (sub == 0) {
+                for (size_t i = 0; i < 512; ++i) raw[i] = rng.nextByte();
+                std::memcpy(raw.data() + (4095ULL * 4096ULL), raw.data(), 512);
+            } else if (sub == 1) {
+                vbr.totalSectors = 1; // totalClusters = 0 -> tests totalClusters - 3 underflow guard!
+                vbr.vbrChecksum = titanrefs::RefsFileSystem::computeVbrChecksum(vbr);
+                std::memcpy(raw.data(), &vbr, sizeof(vbr));
+                std::memcpy(raw.data() + (4095ULL * 4096ULL), &vbr, sizeof(vbr));
+            } else if (sub == 2) {
+                vbr.totalSectors = 32; // totalClusters = 2 (< REFS_MIN_CLUSTERS) -> underflow guard!
+                vbr.vbrChecksum = titanrefs::RefsFileSystem::computeVbrChecksum(vbr);
+                std::memcpy(raw.data(), &vbr, sizeof(vbr));
+                std::memcpy(raw.data() + (4095ULL * 4096ULL), &vbr, sizeof(vbr));
+            } else if (sub == 3) {
+                vbr.totalSectors = UINT64_MAX;
+                vbr.vbrChecksum = titanrefs::RefsFileSystem::computeVbrChecksum(vbr);
+                std::memcpy(raw.data(), &vbr, sizeof(vbr));
+                std::memcpy(raw.data() + (4095ULL * 4096ULL), &vbr, sizeof(vbr));
+            } else {
+                vbr.bytesPerSector = (iter & 1) ? 512u : 0u;
+                vbr.sectorsPerCluster = rng.next32() % 64u;
+                vbr.vbrChecksum = titanrefs::RefsFileSystem::computeVbrChecksum(vbr);
+                std::memcpy(raw.data(), &vbr, sizeof(vbr));
+                std::memcpy(raw.data() + (4095ULL * 4096ULL), &vbr, sizeof(vbr));
+            }
+        } else if (mode == 1) {
+            // Fuzz Primary (0x1E) & Backup Superblocks (raw + CRC64-stamped bogus geometry/LCNs)
+            const uint64_t sbOffs[3] = { sb1Off, sb2Off, sb3Off };
+            for (uint64_t off : sbOffs) {
+                std::vector<uint8_t> page(raw.begin() + static_cast<std::ptrdiff_t>(off),
+                                          raw.begin() + static_cast<std::ptrdiff_t>(off + pageSize));
+                if (iter & 1) {
+                    titanrefs::RefsSuperblock sb{};
+                    std::memcpy(&sb, page.data(), sizeof(sb));
+                    sb.primaryCheckpointLcn = rng.next64();
+                    sb.secondaryCheckpointLcn = rng.next64();
+                    sb.totalClusters = (iter & 2) ? rng.next64() : totalClusters;
+                    sb.metadataPageSize = (iter & 4) ? (rng.next32() & 0xFFFFu) : pageSize;
+                    std::memcpy(page.data(), &sb, sizeof(sb));
+                    stampRefsPageCrc(page);
+                } else {
+                    for (int k = 0; k < 32; ++k) page[rng.next32() % pageSize] ^= rng.nextByte();
+                }
+                std::memcpy(raw.data() + off, page.data(), pageSize);
+            }
+        } else if (mode == 2) {
+            // Fuzz Dual Checkpoints (CHKP) with huge tree heights, huge allocatorPageCount, OOB root LCNs
+            const uint64_t ckOffs[2] = { ck1Off, ck2Off };
+            for (uint64_t off : ckOffs) {
+                std::vector<uint8_t> page(raw.begin() + static_cast<std::ptrdiff_t>(off),
+                                          raw.begin() + static_cast<std::ptrdiff_t>(off + pageSize));
+                titanrefs::RefsCheckpoint ck{};
+                std::memcpy(&ck, page.data(), sizeof(ck));
+                const int sub = (iter / 6) % 4;
+                if (sub == 0) {
+                    ck.objectTableLevels = 100000u; // Stack overflow trap!
+                } else if (sub == 1) {
+                    ck.allocatorPageCount = UINT32_MAX;
+                } else if (sub == 2) {
+                    ck.objectTableRootLcn = rng.next64();
+                    ck.rootDirTreeRootLcn = rng.next64();
+                } else {
+                    for (int k = 0; k < 24; ++k) page[64 + (rng.next32() % 256u)] ^= rng.nextByte();
+                }
+                if (sub != 3) {
+                    std::memcpy(page.data(), &ck, sizeof(ck));
+                }
+                stampRefsPageCrc(page);
+                std::memcpy(raw.data() + off, page.data(), pageSize);
+            }
+        } else if (mode == 3) {
+            // Fuzz ALOC Bitmap Page (CRC64-stamped clusterBitCount=UINT64_MAX overflow, misaligned startBit, self-cycle)
+            const uint64_t alocOff = baseCk.allocatorBitmapRootLcn * 65536ULL;
+            std::vector<uint8_t> page(raw.begin() + static_cast<std::ptrdiff_t>(alocOff),
+                                      raw.begin() + static_cast<std::ptrdiff_t>(alocOff + pageSize));
+            titanrefs::RefsAllocPageHeader ah{};
+            std::memcpy(&ah, page.data(), sizeof(ah));
+            const int sub = (iter / 6) % 4;
+            if (sub == 0) {
+                ah.firstClusterBit = 0;
+                ah.clusterBitCount = UINT64_MAX;
+            } else if (sub == 1) {
+                ah.firstClusterBit = 1;
+                ah.clusterBitCount = UINT64_MAX; // firstClusterBit + clusterBitCount wraps to 0!
+            } else if (sub == 2) {
+                ah.nextPageLcn = baseCk.allocatorBitmapRootLcn; // self-cycle!
+            } else {
+                ah.clusterBitCount = 0;
+            }
+            std::memcpy(page.data(), &ah, sizeof(ah));
+            stampRefsPageCrc(page);
+            std::memcpy(raw.data() + alocOff, page.data(), pageSize);
+        } else if (mode == 4) {
+            // Fuzz MSB+ Object Table B+tree page (CRC64-stamped huge entryCount, OOB slots, huge RefsDiskExtentRun clusterCount!)
+            const uint64_t objOff = baseCk.objectTableRootLcn * 65536ULL;
+            std::vector<uint8_t> page(raw.begin() + static_cast<std::ptrdiff_t>(objOff),
+                                      raw.begin() + static_cast<std::ptrdiff_t>(objOff + pageSize));
+            titanrefs::RefsBTreeNodeHeader nh{};
+            std::memcpy(&nh, page.data(), sizeof(nh));
+            const int sub = (iter / 6) % 5;
+            if (sub == 0) {
+                nh.entryCount = 0xFFFFFFFFu;
+                std::memcpy(page.data(), &nh, sizeof(nh));
+            } else if (sub == 1) {
+                // Corrupt first slot's recordOffset/lengths to test OOB & overflow
+                titanrefs::RefsBTreeSlot slot{};
+                slot.recordOffset = 0xFFFFFFF0u;
+                slot.keyLength = 0xFFFFu;
+                slot.valLength = 0xFFFFu;
+                std::memcpy(page.data() + sizeof(titanrefs::RefsBTreeNodeHeader), &slot, sizeof(slot));
+            } else if (sub == 2) {
+                // Inject monstrous RefsDiskExtentRun::clusterCount = UINT64_MAX (tests scrubDeviceLocked DoS/OOM guard!)
+                for (uint32_t s = 0; s < nh.entryCount; ++s) {
+                    titanrefs::RefsBTreeSlot slot{};
+                    std::memcpy(&slot, page.data() + sizeof(titanrefs::RefsBTreeNodeHeader) + static_cast<size_t>(s) * sizeof(slot), sizeof(slot));
+                    if (slot.keyLength == 17 && slot.valLength == sizeof(titanrefs::RefsDiskExtentRun)) {
+                        titanrefs::RefsDiskExtentRun run{};
+                        std::memcpy(&run, page.data() + slot.recordOffset + slot.keyLength, sizeof(run));
+                        run.clusterCount = (iter & 1) ? UINT64_MAX : 500000000ULL;
+                        run.vcn = UINT64_MAX - 2ULL;
+                        std::memcpy(page.data() + slot.recordOffset + slot.keyLength, &run, sizeof(run));
+                    }
+                }
+            } else if (sub == 3) {
+                nh.level = 99;
+                std::memcpy(page.data(), &nh, sizeof(nh));
+            } else {
+                for (int k = 0; k < 20; ++k) {
+                    page[sizeof(titanrefs::RefsBTreeNodeHeader) + (rng.next32() % (pageSize - sizeof(titanrefs::RefsBTreeNodeHeader)))] ^= rng.nextByte();
+                }
+            }
+            stampRefsPageCrc(page);
+            std::memcpy(raw.data() + objOff, page.data(), pageSize);
+        } else {
+            // Fuzz MSB+ Root Directory B+tree page (self-loop parentId == childObjectId, invalid nameLen) + CompressionEngine
+            const uint64_t dirOff = baseCk.rootDirTreeRootLcn * 65536ULL;
+            std::vector<uint8_t> page(raw.begin() + static_cast<std::ptrdiff_t>(dirOff),
+                                      raw.begin() + static_cast<std::ptrdiff_t>(dirOff + pageSize));
+            titanrefs::RefsBTreeNodeHeader nh{};
+            std::memcpy(&nh, page.data(), sizeof(nh));
+            if (nh.entryCount > 0) {
+                titanrefs::RefsBTreeSlot slot{};
+                std::memcpy(&slot, page.data() + sizeof(titanrefs::RefsBTreeNodeHeader), sizeof(slot));
+                if (slot.recordOffset + slot.keyLength + sizeof(titanrefs::RefsDiskDirEntry) <= pageSize) {
+                    titanrefs::RefsDiskDirEntry de{};
+                    std::memcpy(&de, page.data() + slot.recordOffset + slot.keyLength, sizeof(de));
+                    de.childObjectId = (iter & 1) ? titanrefs::REFS_TABLE_ROOT_DIRECTORY : 0xDEADBEEFULL;
+                    std::memcpy(page.data() + slot.recordOffset + slot.keyLength, &de, sizeof(de));
+                }
+            }
+            stampRefsPageCrc(page);
+            std::memcpy(raw.data() + dirOff, page.data(), pageSize);
+
+            // Also fuzz CompressionEngine LZ4 & RLE
+            std::vector<uint8_t> csrc(rng.next32() % 200u), cdst(rng.next32() % 300u, 0);
+            for (auto& b : csrc) b = rng.nextByte();
+            (void)titanrefs::CompressionEngine::DecompressLZ4(csrc, cdst);
+            (void)titanrefs::CompressionEngine::DecompressRLE(csrc, cdst);
+        }
+
+        // Exercise mount(), scrub(), and repair() against fuzzed volume: must NEVER crash/OOB/UB/leak!
+        titanrefs::RefsFileSystem probe;
+        if (titanrefs::IsSuccess(probe.mount(fuzzDev))) {
+            std::vector<uint8_t> rd(128, 0);
+            size_t br = 0;
+            (void)probe.readFile(L"\\FuzzDir\\blob.bin", 0, rd, br);
+            probe.unmount();
+        }
+        titanrefs::RefsScrubReport scrubRep{};
+        (void)probe.scrub(fuzzDev, scrubRep);
+        titanrefs::RefsScrubReport repairRep{};
+        (void)probe.repair(fuzzDev, repairRep);
+    }
+
+    std::cout << "    [PASS] Wave-10 Dual CHKP torn-write rollback & 250+ VBR/SB/CHKP/ALOC/MSB+ PRNG fuzz inputs verified\n";
+}
+
 int main(int argc, char* argv[]) {
     std::cout << "========================================================\n"
               << "TitanReFS Clean-Room Verification Suite (v3.12)\n"
@@ -1243,7 +1808,9 @@ int main(int argc, char* argv[]) {
         {"Cold_Remount_Persistence_MemoryAndFile",  Test_Cold_Remount_Persistence_MemoryAndFile},
         {"MultiSession_Incremental_Persistence",    Test_MultiSession_Incremental_Persistence},
         {"Real_OnDisk_BitRot_Scrub_And_Recovery",   Test_Real_OnDisk_BitRot_Scrub_And_Recovery},
-        {"MultiLevel_BTree_4K_Clusters",            Test_MultiLevel_BTree_4K_Clusters}
+        {"MultiLevel_BTree_4K_Clusters",            Test_MultiLevel_BTree_4K_Clusters},
+        {"Wave10_MultiLevel_MSBPlus_And_ALOC_Stress", Test_Wave10_MultiLevel_MSBPlus_And_ALOC_Stress},
+        {"Wave10_DualCHKP_TornWrite_And_Parser_Fuzzing", Test_Wave10_DualCHKP_TornWrite_And_Parser_Fuzzing}
     };
 
     std::string filter;

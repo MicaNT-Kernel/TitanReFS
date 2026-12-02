@@ -119,3 +119,5 @@ add_test(NAME TitanRefs_Cold_Remount_Persistence_MemoryAndFile  COMMAND titanref
 add_test(NAME TitanRefs_MultiSession_Incremental_Persistence    COMMAND titanrefs_tests --test MultiSession_Incremental_Persistence)
 add_test(NAME TitanRefs_Real_OnDisk_BitRot_Scrub_And_Recovery   COMMAND titanrefs_tests --test Real_OnDisk_BitRot_Scrub_And_Recovery)
 add_test(NAME TitanRefs_MultiLevel_BTree_4K_Clusters            COMMAND titanrefs_tests --test MultiLevel_BTree_4K_Clusters)
+add_test(NAME TitanRefs_Wave10_MultiLevel_MSBPlus_And_ALOC_Stress    COMMAND titanrefs_tests --test Wave10_MultiLevel_MSBPlus_And_ALOC_Stress)
+add_test(NAME TitanRefs_Wave10_DualCHKP_TornWrite_And_Parser_Fuzzing COMMAND titanrefs_tests --test Wave10_DualCHKP_TornWrite_And_Parser_Fuzzing)

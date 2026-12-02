@@ -73,6 +73,7 @@ inline constexpr uint8_t  REFS_OBJ_REC_EXTENT           = 0x02u;
 inline constexpr size_t   REFS_MAX_LABEL_CHARS          = 64;
 inline constexpr size_t   REFS_MAX_COMPONENT_CHARS      = 1024;
 inline constexpr uint64_t REFS_MAX_FILE_SIZE_BYTES      = 256ULL * 1024ULL * 1024ULL;
+inline constexpr uint32_t REFS_MAX_BTREE_LEVELS         = 16;
 
 // ============================================================================
 // On-Disk Structural Headers (Packed for Exact Binary Layout)
@@ -1782,6 +1783,21 @@ public:
         return activeCheckpoint_;
     }
 
+    [[nodiscard]] size_t getActiveMetadataPageCount() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return activeMetadataLcns_.size();
+    }
+
+    [[nodiscard]] size_t getAllocatedDataClusterCount() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        size_t cnt = 0;
+        for (const auto& [lcn, rc] : clusterRefCounts_) {
+            (void)lcn;
+            if (rc > 0) ++cnt;
+        }
+        return cnt;
+    }
+
 private:
     // ------------------------------------------------------------------------
     // Internal Metadata Structures (Hydrated Strictly From Disk)
@@ -2007,18 +2023,25 @@ private:
         return (it != dirEntries_.end() && it->first.first == dirId);
     }
 
-    void collectSubtreeObjectIdsLocked(uint64_t dirId, std::vector<uint64_t>& outIds) const {
+    void collectSubtreeObjectIdsLocked(uint64_t dirId, std::vector<uint64_t>& outIds,
+                                       std::unordered_set<uint64_t>& visited) const {
+        if (!visited.insert(dirId).second) return;
         outIds.push_back(dirId);
         auto it = dirEntries_.lower_bound({dirId, L""});
         for (; it != dirEntries_.end() && it->first.first == dirId; ++it) {
             const uint64_t childId = it->second;
             auto cIt = objects_.find(childId);
             if (cIt != objects_.end() && cIt->second.isDirectory) {
-                collectSubtreeObjectIdsLocked(childId, outIds);
-            } else {
+                collectSubtreeObjectIdsLocked(childId, outIds, visited);
+            } else if (visited.insert(childId).second) {
                 outIds.push_back(childId);
             }
         }
+    }
+
+    void collectSubtreeObjectIdsLocked(uint64_t dirId, std::vector<uint64_t>& outIds) const {
+        std::unordered_set<uint64_t> visited;
+        collectSubtreeObjectIdsLocked(dirId, outIds, visited);
     }
 
     void touchObjectTimesLocked(uint64_t objId, uint64_t now) {
@@ -2374,6 +2397,11 @@ private:
             outCk.seqNo == 0 ||
             outCk.seqNo != outCk.header.seqNo ||
             outCk.allocatorPageCount == 0 ||
+            outCk.allocatorPageCount > expectedTotalClusters ||
+            outCk.objectTableLevels > REFS_MAX_BTREE_LEVELS ||
+            outCk.containerTableLevels > REFS_MAX_BTREE_LEVELS ||
+            outCk.rootDirTreeLevels > REFS_MAX_BTREE_LEVELS ||
+            outCk.checksumTreeLevels > REFS_MAX_BTREE_LEVELS ||
             outCk.allocatorBitmapRootLcn >= expectedTotalClusters ||
             outCk.objectTableRootLcn >= expectedTotalClusters ||
             outCk.containerTableRootLcn >= expectedTotalClusters ||
@@ -2573,7 +2601,8 @@ private:
                                     uint64_t* pagesScanned,
                                     uint64_t* pageErrors) {
         if (pagesScanned) (*pagesScanned) += 1;
-        if (nodeLcn < REFS_FIRST_ALLOCATABLE_LCN || nodeLcn >= totalClusters - 4) {
+        if (expectedLevel > REFS_MAX_BTREE_LEVELS ||
+            nodeLcn < REFS_FIRST_ALLOCATABLE_LCN || nodeLcn >= totalClusters - 4) {
             if (pageErrors) (*pageErrors) += 1;
             return Status::CorruptVolume;
         }
@@ -2602,22 +2631,24 @@ private:
             return Status::CorruptVolume;
         }
 
-        const size_t slotsEnd = static_cast<size_t>(nh.dataStartOffset) +
-                                static_cast<size_t>(nh.entryCount) * sizeof(RefsBTreeSlot);
-        if (slotsEnd > pageSize) {
+        const size_t maxEntries = (pageSize - static_cast<size_t>(nh.dataStartOffset)) / sizeof(RefsBTreeSlot);
+        if (nh.entryCount > maxEntries) {
             if (pageErrors) (*pageErrors) += 1;
             return Status::CorruptVolume;
         }
+        const size_t slotsEnd = static_cast<size_t>(nh.dataStartOffset) +
+                                static_cast<size_t>(nh.entryCount) * sizeof(RefsBTreeSlot);
 
         Status worstErr = Status::Success;
         for (uint32_t i = 0; i < nh.entryCount; ++i) {
             RefsBTreeSlot slot{};
             std::memcpy(&slot, pageBuf.data() + nh.dataStartOffset + static_cast<size_t>(i) * sizeof(RefsBTreeSlot), sizeof(slot));
-            const size_t recEnd = static_cast<size_t>(slot.recordOffset) + slot.keyLength + slot.valLength;
-            if (slot.recordOffset < slotsEnd || recEnd > pageSize) {
+            const size_t recLen = static_cast<size_t>(slot.keyLength) + static_cast<size_t>(slot.valLength);
+            if (slot.recordOffset < slotsEnd || slot.recordOffset > pageSize || recLen > pageSize - slot.recordOffset) {
                 if (pageErrors) (*pageErrors) += 1;
                 return Status::CorruptVolume;
             }
+            const size_t recEnd = static_cast<size_t>(slot.recordOffset) + recLen;
 
             if (nh.level == 0) {
                 BTreeEntry ent;
@@ -3064,8 +3095,8 @@ private:
                 }
                 RefsAllocPageHeader ah{};
                 std::memcpy(&ah, buf.data(), sizeof(ah));
-                if (ah.firstClusterBit != expectedStartBit || ah.clusterBitCount == 0 ||
-                    ah.firstClusterBit + ah.clusterBitCount > totalClusters) {
+                if (ah.firstClusterBit != expectedStartBit || (ah.firstClusterBit % 8) != 0 ||
+                    ah.clusterBitCount == 0 || ah.clusterBitCount > totalClusters - ah.firstClusterBit) {
                     return Status::CorruptVolume;
                 }
 
@@ -3079,7 +3110,7 @@ private:
                 curLcn = ah.nextPageLcn;
                 ++pagesRead;
             }
-            if (pagesRead != ck.allocatorPageCount || expectedStartBit != totalClusters) {
+            if (pagesRead != ck.allocatorPageCount || expectedStartBit != totalClusters || curLcn != 0) {
                 return Status::CorruptVolume;
             }
         }
@@ -3126,7 +3157,8 @@ private:
                 if (run.lcn < REFS_FIRST_ALLOCATABLE_LCN ||
                     run.clusterCount == 0 ||
                     run.lcn > totalClusters - 4 ||
-                    run.clusterCount > (totalClusters - 4) - run.lcn) {
+                    run.clusterCount > (totalClusters - 4) - run.lcn ||
+                    run.vcn > UINT64_MAX - run.clusterCount) {
                     return Status::CorruptVolume;
                 }
                 for (uint64_t k = 0; k < run.clusterCount; ++k) {
@@ -3156,12 +3188,15 @@ private:
             const uint16_t nameLen = static_cast<uint16_t>(
                 (static_cast<uint16_t>(ent.key[8]) << 8) | static_cast<uint16_t>(ent.key[9])
             );
-            if (ent.key.size() != 10 + static_cast<size_t>(nameLen) * 2) {
+            if (nameLen == 0 || ent.key.size() != 10 + static_cast<size_t>(nameLen) * 2) {
                 return Status::CorruptVolume;
             }
             std::wstring name = decodeUtf16Le(ent.key.data() + 10, nameLen);
             RefsDiskDirEntry de{};
             std::memcpy(&de, ent.val.data(), sizeof(de));
+            if (de.childObjectId == parentId || loadedObjects.find(de.childObjectId) == loadedObjects.end()) {
+                return Status::CorruptVolume;
+            }
             loadedDirEntries[{parentId, std::move(name)}] = de.childObjectId;
         }
 
@@ -3217,7 +3252,12 @@ private:
         std::memcpy(volumeGuid_.data(), sb.header.volumeGuid, sizeof(volumeGuid_));
         seqNo_ = ck.seqNo;
         virtualClock_ = ck.virtualClock;
-        nextObjectId_ = ck.nextObjectId;
+        uint64_t maxObjId = std::max<uint64_t>(0x600, ck.nextObjectId);
+        if (!loadedObjects.empty()) {
+            const uint64_t highest = loadedObjects.rbegin()->first;
+            if (highest > maxObjId) maxObjId = highest;
+        }
+        nextObjectId_ = maxObjId;
         volumeLabel_ = (ck.volumeLabelLen > 0)
             ? decodeLabelFromU16(ck.volumeLabel, ck.volumeLabelLen)
             : decodeLabelFromU16(sb.volumeLabel, sb.volumeLabelLen);
@@ -3356,6 +3396,12 @@ private:
         const uint32_t secPerClus = vbr.sectorsPerCluster;
         const uint64_t clusBytes = static_cast<uint64_t>(vbr.bytesPerSector) * secPerClus;
         const uint64_t totalClusters = vbr.totalSectors / secPerClus;
+        if (vbr.bytesPerSector != dev.getBlockSize() ||
+            vbr.totalSectors > dev.getTotalBlocks() ||
+            totalClusters < REFS_MIN_CLUSTERS) {
+            rep.metadataErrors += 1;
+            return false;
+        }
         const uint32_t pageSize = computeMetadataPageSize(static_cast<uint32_t>(clusBytes));
 
         RefsSuperblock sb0{}, sb1{}, sb2{};
@@ -3537,6 +3583,14 @@ private:
         for (const auto& [oid, runs] : fileExtents) {
             bool fileHasCorruption = false;
             for (const auto& run : runs) {
+                if (run.lcn < REFS_FIRST_ALLOCATABLE_LCN ||
+                    run.clusterCount == 0 ||
+                    run.lcn > totalClusters - 4 ||
+                    run.clusterCount > (totalClusters - 4) - run.lcn) {
+                    rep.metadataErrors += 1;
+                    fileHasCorruption = true;
+                    continue;
+                }
                 for (uint64_t k = 0; k < run.clusterCount; ++k) {
                     const uint64_t lcn = run.lcn + k;
                     auto cacheIt = clusterCheckedOk.find(lcn);

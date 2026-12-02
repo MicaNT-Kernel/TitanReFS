@@ -63,15 +63,14 @@ public:
 
     static bool DecompressRLE(std::span<const uint8_t> src, std::span<uint8_t> dst) noexcept {
         if (src.empty()) return dst.empty();
+        if (dst.empty()) return false;
         if (src[0] == 0xFF && src.size() == 9) {
             uint64_t encodedLen = 0;
             for (size_t i = 0; i < 8; ++i) {
                 encodedLen |= static_cast<uint64_t>(src[1 + i]) << (i * 8);
             }
             if (encodedLen != dst.size()) return false;
-            if (!dst.empty()) {
-                std::memset(dst.data(), 0, dst.size());
-            }
+            std::memset(dst.data(), 0, dst.size());
             return true;
         }
 
@@ -80,11 +79,12 @@ public:
         while (srcIdx + 1 < src.size() && dstIdx < dst.size()) {
             uint8_t run = src[srcIdx++];
             uint8_t val = src[srcIdx++];
+            if (run == 0) return false;
             size_t toWrite = std::min(static_cast<size_t>(run), dst.size() - dstIdx);
             std::memset(dst.data() + dstIdx, val, toWrite);
             dstIdx += toWrite;
         }
-        return dstIdx == dst.size();
+        return dstIdx == dst.size() && srcIdx == src.size();
     }
 
     // ------------------------------------------------------------------------
